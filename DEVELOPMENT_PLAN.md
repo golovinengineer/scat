@@ -1,6 +1,8 @@
 # Scat - Serial CAT Development Plan
 
-A cross-platform CLI serial port tool for hardware developers. Similar to tio, focused on connecting to microcontroller-based devices via USB-UART adapters.
+A cross-platform CLI serial port tool for hardware developers.
+Similar to tio, focused on connecting to microcontroller-based
+devices via USB-UART adapters.
 
 ## Project Overview
 
@@ -181,7 +183,26 @@ informative error if port not found
 - [ ] Custom color schemes / themes
 - [ ] Configurable key bindings
 - [ ] Vi-mode and Emacs-mode support
-- [ ] Mouse support for selection/scrolling
+- [ ] Mouse support for selection/scrollin
+
+### RTT viewer features
+
+- [ ] Connection via various debug probes (not only Segger's ones)
+- [ ] Auto reconnection upon hardware reset
+- [ ] Full duplex (is it possible with RTT?)
+
+### Zephyr RTOS features/integration
+
+- [ ] Serial recovery support via SMP to download firmware
+- [ ] Settings get/set via SMP
+- [ ] Image management via SMP
+
+### General programming features via probe-rs
+
+- [ ] Programming any SoC supported by probe-rs
+- [ ] Memory examination via probe-rs
+- [ ] Ensure serial port/debug probe of same phisical device (like CMSIS-DAP
+with USB-CDC)
 
 ### Advanced Serial Features
 
@@ -229,7 +250,8 @@ informative error if port not found
 
 - **Serial Communication**: `serialport` crate (cross-platform, well-maintained)
 - **CLI Args**: `clap` (ergonomic, generates help automatically)
-- **TUI**: Consider `crossterm` or `termion` for terminal control if adding advanced UI
+- **TUI**: Consider `crossterm` or `termion` for terminal control if
+adding advanced UI
 - **Error Handling**: `anyhow` for error propagation
 
 ### Architecture
@@ -240,6 +262,7 @@ informative error if port not found
 
 ### Testing Strategy
 
+- Unit Tests
 - Test with real USB-UART adapters (CH340, FT232)
 - Test with virtual serial ports (socat on Linux)
 - Verify on Linux (Fedora/Ubuntu), macOS, Windows
