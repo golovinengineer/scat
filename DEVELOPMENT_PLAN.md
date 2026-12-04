@@ -1,286 +1,313 @@
-# Scat - Serial CAT Development Plan
+# scat: development plan
 
-A cross-platform CLI serial port tool for hardware developers.
-Similar to tio, focused on connecting to microcontroller-based
-devices via USB-UART adapters.
+A terminal for talking to the device on your desk. Serial and RTT work
+the same way, and the defaults suit an embedded developer, not a modem
+user from 1995.
 
-## Project Overview
-
-**Name**: Scat (Serial CAT)
-**Language**: Rust
-**Platforms**: Linux, macOS, Windows
-**Target Users**: Hardware developers working with microcontrollers
+Inspired by [tio](https://github.com/tio/tio) (simple, no menus, it
+reconnects on its own) and minicom (does many things), with probe-rs for
+RTT and flashing.
 
 ---
 
-## Phase 1: MVP - Core Serial Communication
+## 1. Product principles
 
-### Step 1.1: Project Setup & Dependencies
+1. **Zero-config first run.** `scat` with no arguments shows a list of
+   ports and probes to pick from. 115200 8N1 is the default. No setup
+   menus.
+2. **The device will reset and re-enumerate.** Treat that as normal.
+   Reconnect on its own, find the device again by USB serial number (the
+   path can change), and show a marker in the output instead of exiting.
+3. **One UX for every transport.** Serial, RTT and (later) TCP share the
+   same keys, logging, timestamps, hex mode and decoders.
+4. **Plays well with the shell.** Output stays in the terminal's own
+   scrollback, so copy-paste, tmux and `| grep` keep working. When
+   stdout is not a TTY, scat drops the UI and streams bytes.
+5. **Small core, optional extras.** probe-rs is a large dependency, so
+   RTT and flashing go behind a cargo feature. Flashing stays at
+   "flash + reset + attach". It is not a debugger.
 
-- [x] Initialize Cargo project
-- [x] Add dependencies: `serialport`, `clap`, `anyhow`
-- [x] Create basic project structure:
-  - `src/main.rs` - CLI entry point
-  - `src/serial.rs` - Serial port communication
-  - `src/ui.rs` - Terminal UI components
+## 2. Current state (audit, 2026-12-04)
 
-**Expected Output**: Project compiles with all dependencies
+| Area | State |
+|---|---|
+| CLI (`clap`) | Port, baud, data/stop bits, parity, `--list`. Well covered by `tests/cli_args_tests.rs`. |
+| Port listing | Works: prints VID/PID, manufacturer, product. Does not show the USB serial number. |
+| Open port | Works, but **`parity` is ignored** (always `Parity::None` in `serial::open_port`). |
+| Terminal session | **Placeholder**: `ui::run` enters the alternate screen, sleeps 2 s, exits. No I/O. |
+| Alternate screen | Wrong for a serial terminal: everything received is lost when scat exits. Remove it. |
+| `tokio` | Declared but unused (compiler warns). probe-rs and serialport are blocking APIs anyway. |
+| Misc | `Cargo.toml` repository URL is a placeholder. 11 build warnings. |
 
----
+In short, scat has argument parsing and port listing, and the core loop
+does not exist yet.
 
-### Step 1.2: CLI Argument Parsing
+## 3. Architecture
 
-- [ ] Implement CLI argument handling using `clap` for:
-  - Port selection (e.g., `/dev/ttyUSB0`, `COM3`)
-  - Baud rate (default 115200, configurable)
-  - Data bits (default 8)
-  - Stop bits (default 1)
-  - Parity (default none)
-- [ ] Add `--help` and `--version` support
-- [ ] Add config file support (optional in MVP)
+```
+            ┌──────────── CLI / config / profiles ───────────┐
+            │                                                │
+   ┌────────▼────────┐   events    ┌──────────────────────┐  │
+   │   Transport     │────────────▶│      Session         │  │
+   │  (trait)        │◀────────────│  - key handling      │  │
+   │  ├ Serial       │   bytes     │  - status line       │  │
+   │  ├ Rtt (feat)   │             │  - reconnect logic   │  │
+   │  └ Tcp (later)  │             └──────────┬───────────┘  │
+   └─────────────────┘                        │              │
+                                  ┌───────────▼───────────┐  │
+                                  │   Output pipeline     │  │
+                                  │ decoder → filters →   │  │
+                                  │ sinks (tty, log file) │  │
+                                  └───────────────────────┘  │
+```
 
-**Expected Output**: `scat --help` shows all options;
-`scat /dev/ttyUSB0 -b 115200` parses correctly
+- **`Transport` trait**: `read`, `write`, `reconnect`, `describe`, plus
+  optional controls (`set_dtr`, `set_rts`, `send_break`,
+  `select_channel`). Serial and RTT each implement it, so everything
+  above this layer is shared.
+- **Threads + channels, no tokio.** One reader thread per transport, one
+  stdin/key thread, and the main thread runs the session loop on a
+  `crossbeam-channel` (or `std::sync::mpsc`) select. probe-rs is
+  synchronous, so tokio would only add friction. Drop the dependency.
+- **Output pipeline**: bytes → decoder (raw text, hex, defmt) →
+  line-based filters (timestamps, log-level colouring, search
+  highlighting) → sinks (terminal, log file). This is the place to test
+  without hardware.
+- **UI mode**: inline / tio-style. Raw mode, no alternate screen, an
+  optional one-line status bar, and a prefix key (default `Ctrl-T`, like
+  tio) for commands. This keeps native scrollback. A full-screen TUI
+  (ratatui) can come later as `--tui` for split RTT channel views.
+- **Feature flags**: `default = ["rtt"]` (decided), `rtt = ["dep:probe-rs"]`,
+  `flash = ["rtt"]`, `defmt = ["dep:defmt-decoder"]`, `smp = [...]`. `cargo install
+  scat --no-default-features` gives a small serial-only binary.
 
----
+Proposed module layout:
 
-### Step 1.3: Basic Serial Port Opening & Closure
+```
+src/
+  main.rs            CLI entry, dispatch
+  cli.rs             clap definitions (moved out of main.rs)
+  config.rs          TOML config + profiles
+  session.rs         event loop, prefix-key commands, reconnect
+  term.rs            raw mode guard, status line, colours
+  transport/mod.rs   Transport trait, TransportEvent
+  transport/serial.rs
+  transport/rtt.rs   (feature = "rtt")
+  pipeline/          decoder.rs, hex.rs, timestamp.rs, highlight.rs, log.rs
+  flash.rs           (feature = "flash")
+  discover.rs        port/probe listing, interactive picker, matching
+```
 
-- [ ] Implement `SerialPort` struct to wrap serialport crate
-- [ ] Handle port opening with proper error messages
-- [ ] Graceful shutdown (Ctrl+C handling)
-- [ ] Test on actual hardware or virtual serial port
+### CLI shape
 
-**Expected Output**: Program opens/closes ports cleanly;
-informative error if port not found
+```
+scat                              # interactive picker (ports + probes)
+scat /dev/ttyACM0 [-b 921600]     # serial (tio-compatible form)
+scat --match 303a:1001            # match by VID:PID / serial / name substring
+scat my-board                     # named profile from config
+scat rtt [--chip nRF52840_xxAA] [--elf fw.elf] [--channel 0]
+scat flash fw.elf [--chip ...] [--then rtt|serial]
+scat list [--json]                # ports + probes (keep --list as alias)
+```
 
----
-
-### Step 1.4: Read from Serial Port
-
-- [ ] Spawn background thread to read from serial port
-- [ ] Display incoming data to stdout
-- [ ] Handle disconnections gracefully
-- [ ] Show received data in hex/ASCII format (configurable)
-
-**Expected Output**: Connect to device, see real-time data stream
-
----
-
-### Step 1.5: Write to Serial Port
-
-- [ ] Read user input from stdin
-- [ ] Send input to serial port
-- [ ] Handle line endings (LF, CR, CRLF - configurable)
-- [ ] Optionally echo sent data to screen
-
-**Expected Output**: Type commands and receive responses from device
-
----
-
-## Phase 2: Enhanced UX & Features
-
-### Step 2.1: Status Bar / Info Display
-
-- [ ] Show port name, baud rate, connection status
-- [ ] Display connected/disconnected state with visual indicator
-- [ ] Show data statistics (bytes sent/received)
-
-**Expected Output**: Status line at bottom of terminal showing connection info
-
----
-
-### Step 2.2: Local Echo & Line Control
-
-- [ ] Toggle local echo on/off
-- [ ] Configurable line endings on send
-- [ ] Show/hide sent characters
-- [ ] Handle backspace and delete properly
-
-**Expected Output**: Terminal behaves like minicom with proper input handling
-
----
-
-### Step 2.3: Hexdump / Raw View Modes
-
-- [ ] Toggle between plain text and hexdump view
-- [ ] Show both ASCII and hex simultaneously
-- [ ] Color-code received vs sent data
-- [ ] Timestamp each line (optional)
-
-**Expected Output**: Key command to switch between views in real-time
-
----
-
-### Step 2.4: Reconnection Logic
-
-- [ ] Auto-detect port disconnection
-- [ ] Retry connection with exponential backoff
-- [ ] Notify user of reconnection attempts
-- [ ] Optional auto-reconnect toggle
-
-**Expected Output**: Pull USB cable and device reconnects cleanly when plugged back
+The positional port and the subcommands can live side by side with clap
+`args_conflicts_with_subcommands`. A profile name and a port path are
+told apart by checking whether the path exists.
 
 ---
 
-## Phase 3: Developer Quality of Life
+## 4. Milestones
 
-### Step 3.1: Logging / Session Recording
+Each milestone ends with a release you can use. Order matters: get M1
+right before adding features.
 
-- [ ] Save session to file (optional)
-- [ ] Log only output, or both input & output
-- [ ] Rotating logs or single-session logs
-- [ ] Timestamp each logged line
+### M0: Cleanup (small)
 
-**Expected Output**: `--log session.log` creates session transcript
+- [ ] Pass `parity` through to `serialport` (bug).
+- [ ] Remove the alternate screen and the `tokio` dependency.
+- [ ] Move clap definitions to `cli.rs`. Use `clap::ValueEnum` for
+      parity, data bits and stop bits (drops the hand-written `FromStr`
+      and gives nicer help).
+- [ ] Fix the repository URL. Make `cargo clippy -- -D warnings` clean.
+- [ ] CI (GitHub Actions): build + test + clippy on Linux, macOS,
+      Windows.
 
----
+### M1: A working serial terminal (the MVP)
 
-### Step 3.2: Macro / Shortcut Commands
+- [ ] `Transport` trait + `SerialTransport`.
+- [ ] Reader thread → stdout. Key thread → port. RAII guard that always
+      restores the terminal (including on panic).
+- [ ] Prefix-key commands (`Ctrl-T` then a key): `q` quit, `?` help,
+      `c` clear, `e` local echo, `h` hex mode, `t` timestamps, `s`
+      stats, `Ctrl-T` sends a literal Ctrl-T.
+- [ ] Line endings: map outgoing Enter to CR / LF / CRLF; map incoming
+      CR/LF (`--map` like tio: `icrnl`, `onlcrnl`...).
+- [ ] Clear error messages: port busy (show which process, if the OS can
+      tell), permission denied (Linux: suggest the `dialout` group /
+      udev rule), not found (suggest `scat list`).
+- [ ] Non-TTY mode: `scat /dev/ttyACM0 > log.txt` and
+      `echo cmd | scat ...` work without raw mode.
+- [ ] Tests: run the pipeline on byte streams; end-to-end test over a
+      pty pair (`socat` / `openpty`) on Unix.
 
-- [ ] Define quick commands in config file
-- [ ] Hotkeys to send predefined strings
-- [ ] Environment variable expansion
-- [ ] Newline handling in macros
+**Done when** you can talk to an ESP32 / STM32 / nRF board every day
+instead of using tio.
 
-**Expected Output**: Press Ctrl+S to send "reset\n" or similar
+### M2: Behaviour for embedded devices
 
----
+- [ ] **Auto-reconnect**: on disconnect, wait for the same device
+      (match by USB serial number, then VID:PID+location, then path).
+      Print `--- disconnected ---` / `--- reconnected ---` markers.
+      On by default; `--no-reconnect` turns it off.
+- [ ] **Discovery & picker**: `scat list` shows path, VID:PID, serial
+      number, product and a guessed board name (built-in table of common
+      chips: CH340, CP210x, FTDI, ESP32-S3 USB-JTAG, ST-Link VCP, J-Link
+      CDC, CMSIS-DAP, RP2040...). `scat` with no args opens a fuzzy
+      picker. `--match <text>` selects without the picker.
+- [ ] **Control lines**: toggle DTR/RTS, send break, and a `reset`
+      command with configurable sequences (`esp32-reset`,
+      `esp32-bootloader`, plain DTR pulse).
+- [ ] **Timestamps**: off / absolute / relative / delta per line.
+- [ ] **Log-level highlighting**: colour lines by level for common
+      formats (Zephyr `<err>`, ESP-IDF `E (123)`, defmt, `log` crate,
+      generic `ERROR|WARN|INFO`). Leave ANSI colours from the device
+      unchanged.
+- [ ] **Session log**: `--log file` (plain text with timestamps) and
+      `Ctrl-T l` to toggle it at runtime.
+- [ ] Status line (optional, `--status`): transport, settings, RX/TX
+      counts, connection state, log/hex/timestamp indicators.
 
-### Step 3.3: Search & Filtering
+### M3: RTT via probe-rs (`feature = "rtt"`)
 
-- [ ] Search/grep received data in real-time
-- [ ] Highlight matching lines
-- [ ] Filter to show only matching lines
-- [ ] Case-sensitive/insensitive toggle
+- [ ] `RttTransport`: open probe → attach to the target **without
+      halting it** → find the RTT control block → stream up-channel 0.
+      Down channel 0 takes keyboard input (RTT is full duplex: up
+      channels go target→host, down channels host→target).
+- [ ] Finding the control block: use the `_SEGGER_RTT` symbol from
+      `--elf`. Without an ELF, scan RAM (ranges from the probe-rs chip
+      target description).
+- [ ] Choosing the chip, in priority order: `--chip`, then the profile,
+      then the `probe-rs run --chip X` runner in `.cargo/config.toml`,
+      then `Embed.toml`, then ARM auto-detection where probe-rs supports
+      it. Otherwise fail with a clear error that names `scat chips
+      <filter>`.
+- [ ] Choosing the probe: `--probe VID:PID[:serial]`. Probes appear in
+      `scat list` next to serial ports.
+- [ ] **Multiple channels**: `--channel N`, `Ctrl-T 0-9` to switch, or
+      `--channel all` with a `[ch1]` prefix on each line.
+- [ ] **Reconnect after target reset**: detect a lost or reinitialised
+      control block (the address changed or the buffer pointers reset)
+      and attach again. Same markers as serial.
+- [ ] Polling interval setting. Note the effect on halting/debugging
+      and on power-sensitive targets in the docs.
 
-**Expected Output**: Ctrl+F to search, highlight matches
+**Done when** `scat rtt --elf target/thumbv7em-none-eabihf/debug/app`
+works as easily as `scat /dev/ttyACM0`.
 
----
+### M4: defmt decoding (`feature = "defmt"`)
 
-### Step 3.4: Port Discovery / Auto-Connect
+- [ ] defmt decoder stage (`defmt-decoder` crate) fed by `--elf`. Works
+      over **both RTT and serial** (rzcobs-framed defmt over UART is
+      common, and few tools decode it).
+- [ ] Location info (`file:line`) and log levels mapped to the M2
+      highlighting.
+- [ ] Warn when the ELF does not match the running firmware (compare the
+      defmt version/table, or the RTT block address).
 
-- [ ] List available serial ports with info
-- [ ] Show USB VID:PID for identification
-- [ ] Auto-connect to known device
-- [ ] Handle multiple identical devices gracefully
+### M5: Flash and go (`feature = "flash"`)
 
-**Expected Output**: `scat --list` shows ports; `scat --find "CH340"` connects automatically
+Keep it small: **flash + reset + attach**. Nothing more.
 
----
+- [ ] `scat flash fw.elf|.hex|.bin --chip X [--base-addr 0x...]` with a
+      progress bar (probe-rs `flashing::download_file_with_options`).
+- [ ] `--then rtt` (re-attach using the same ELF) / `--then serial
+      <port>` (wait for the port to re-enumerate, then open it). This
+      covers the main daily loop: build → flash → watch logs.
+- [ ] Cargo runner use: `runner = "scat flash --then rtt --chip X"` so
+      that `cargo run` flashes and opens the monitor.
+- [ ] `Ctrl-T r` inside an RTT session: reset the target over the probe.
+      `Ctrl-T f`: flash the last ELF again, then re-attach.
 
-## Good-to-Have Features
+### M6: Config & profiles
 
-### Performance & Stability
+- [ ] TOML config: global `~/.config/scat/config.toml` + project
+      `.scat.toml` (searched upward from the current directory, like
+      `.cargo/`).
+- [ ] Profiles: name → transport, match rule, baud, line mapping, reset
+      sequence, chip, ELF path, decoders, log file. `scat my-board` uses
+      a profile.
+- [ ] Remember the last device used per project directory, so plain
+      `scat` reconnects to it.
+- [ ] Key bindings and colours settable in config (prefix key
+      included).
+- [ ] Macros: `Ctrl-T F1..F12` sends a configured string (escape
+      sequences allowed).
 
-- [ ] Handle high baud rates (>1MHz) without data loss
-- [ ] Buffered read/write for performance
-- [ ] Configurable buffer sizes
-- [ ] Memory usage monitoring
+### M7: MCUmgr / SMP (`feature = "smp"`)
 
-### Terminal Features
+Useful for any app built with MCUboot (Zephyr, NuttX, Mynewt, RIOT), and
+also for MCUboot serial recovery mode.
 
-- [ ] Custom color schemes / themes
-- [ ] Configurable key bindings
-- [ ] Vi-mode and Emacs-mode support
-- [ ] Mouse support for selection/scrollin
-
-### RTT viewer features
-
-- [ ] Connection via various debug probes (not only Segger's ones)
-- [ ] Auto reconnection upon hardware reset
-- [ ] Full duplex (is it possible with RTT?)
-
-### Zephyr RTOS features/integration
-
-- [ ] Serial recovery support via SMP to download firmware
-- [ ] Settings get/set via SMP
-- [ ] Image management via SMP
-
-### General programming features via probe-rs
-
-- [ ] Programming any SoC supported by probe-rs
-- [ ] Memory examination via probe-rs
-- [ ] Ensure serial port/debug probe of same phisical device (like CMSIS-DAP
-with USB-CDC)
-
-### Advanced Serial Features
-
-- [ ] RTS/CTS flow control toggle
-- [ ] DTR/DSR line control
-- [ ] XON/XOFF software flow control
-- [ ] Send/receive break signals
-- [ ] Serial line state monitoring (CD, RI, etc.)
-
-### Cross-Platform Enhancements
-
-- [ ] Native Windows console color support
-- [ ] Linux TTY/PTY handling
-- [ ] macOS specific optimizations
-- [ ] USB CDC device detection
-
-### Developer Convenience
-
-- [ ] YAML config file support
-- [ ] Multiple saved profiles (per device)
-- [ ] Integration with common dev boards (Arduino, ESP32 presets)
-- [ ] Plugin/script support for custom processing
-- [ ] Integration with tmux/screen
-
-### Documentation & UX
-
-- [ ] Built-in man page
-- [ ] Interactive tutorial on first run
-- [ ] Command cheat-sheet
-- [ ] Dark/light mode themes
-- [ ] Accessibility features (high contrast mode)
-
-### Testing & Validation
-
-- [ ] Unit tests for serial communication
-- [ ] Integration tests with virtual serial ports
-- [ ] Stress tests for data integrity
-- [ ] Performance benchmarks
-
----
-
-## Technical Decisions
-
-### Libraries
-
-- **Serial Communication**: `serialport` crate (cross-platform, well-maintained)
-- **CLI Args**: `clap` (ergonomic, generates help automatically)
-- **TUI**: Consider `crossterm` or `termion` for terminal control if
-adding advanced UI
-- **Error Handling**: `anyhow` for error propagation
-
-### Architecture
-
-- Single-threaded main with read/write on separate OS-level threads
-- Event-based model for commands (Ctrl+C, etc.)
-- Modular design for easy feature addition
-
-### Testing Strategy
-
-- Unit Tests
-- Test with real USB-UART adapters (CH340, FT232)
-- Test with virtual serial ports (socat on Linux)
-- Verify on Linux (Fedora/Ubuntu), macOS, Windows
-
----
-
-## Success Criteria
-
-**MVP Complete**: Tool can open port, send/receive data, display properly
-**Phase 2 Complete**: Professional UX with status, echo control, view modes
-**Phase 3 Complete**: Power-user features for serious hardware developers
+- [ ] SMP protocol core: serial framing (base64 + CRC16, packet
+      start/continuation markers), CBOR, request/response matching, MTU
+      handling. Evaluate existing crates first.
+- [ ] `scat smp image list|upload|test|confirm|erase` with progress and
+      resume. Image hash/version shown before upload.
+- [ ] `scat smp os reset|echo|info`, `scat smp settings read|write`.
+- [ ] MCUboot serial recovery: wait-for-bootloader flow and clear docs.
+- [ ] SMP **inside a terminal session**: on a UART shared by Zephyr
+      shell and mcumgr, `Ctrl-T u <file>` pauses output, uploads, and
+      resumes.
 
 ---
 
-## Known Challenges
+## 5. Backlog (after 1.0, pick when needed)
 
-1. **Cross-platform serial port access** - Handled by `serialport` crate
-2. **Terminal control** - May need platform-specific code for optimal UX
-3. **Unicode/line encoding** - Serial data is bytes, need flexible handling
-4. **Port discovery** - USB enumeration differs per OS
-5. **Real-time performance** - Ensure no dropped bytes at high baud rates
+- **Send file** / XMODEM / YMODEM: old serial file-transfer protocols
+  (128-byte packets with checksum and ACK), still used by U-Boot
+  `loadx/loady` and some vendor ROM bootloaders.
+- SMP over UDP / BLE (after M7 is solid on serial).
+- **TCP transport** (`scat tcp://host:port`) for ser2net / ESP-Link /
+  remote labs, and a **socket/pty server** so other tools can share the
+  same connection (as tio does).
+- **Probe/port pairing**: link a CMSIS-DAP/ST-Link probe to its own VCP
+  serial port (same USB serial / hub location), so `scat flash --then
+  serial` needs no port argument.
+- `--tui` full-screen mode with split panes (several RTT channels, or
+  serial + RTT side by side).
+- Search in the session (`Ctrl-T /`), filter mode.
+- Scripting hooks (on line match → run command / send string), e.g.
+  automatic tests that wait for `"PASS"`.
+- Shell completions and a man page (`clap_complete`, `clap_mangen`).
+- High-baud stress test (≥3 Mbaud, 0 bytes lost) in CI using a
+  loopback/pty.
+
+## 6. Explicitly out of scope
+
+- Debugger features (breakpoints, GDB server, memory editing). Use
+  probe-rs / VS Code for those.
+- Modem dialling, Zmodem, minicom-style menus.
+- A plugin ABI.
+
+## 7. Decisions
+
+1. **Inline UI**: decided. Inline (tio-style) by default, which keeps
+   native scrollback and pipes. A full-screen `--tui` may come later.
+2. **Prefix key `Ctrl-T`**: decided, settable in config. Rejected:
+   `Ctrl-A`/`Ctrl-B` (tmux/screen, shell line editing), `Ctrl-S`/`Ctrl-Q`
+   (XOFF/XON flow control), `Ctrl-C/D/E/F/U/W/K/L` (used by device shells).
+   `Ctrl-T` is unbound in the Zephyr shell, and tio users already know it.
+3. **`rtt` is a default feature**: decided. `cargo install scat` includes
+   RTT. `--no-default-features` gives a small serial-only build.
+
+## 8. Testing strategy
+
+- **Unit**: pipeline stages, line-ending mapping, config merging, device
+  matching rules, CLI parsing (current suite).
+- **Integration (Unix)**: pty pair stands in for a serial device.
+  Covers echo, reconnect (close/reopen the pty), non-TTY mode.
+- **Hardware (manual, release checklist)**: CH340/CP2102 adapter,
+  ESP32-S3 native USB (re-enumerates on reset), STM32 Nucleo (ST-Link
+  VCP + RTT), nRF52840-DK (J-Link), RP2040 + debugprobe (CMSIS-DAP).
+- **CI**: Linux/macOS/Windows build + unit tests. The RTT feature is
+  compiled on every platform even though it is not exercised.
