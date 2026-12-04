@@ -14,7 +14,6 @@
 
 use anyhow::Result;
 use serialport::SerialPort;
-use std::io::{Read, Write};
 use std::time::Duration;
 
 use crate::Parity;
@@ -66,7 +65,7 @@ pub fn open_port(
     stop_bits: u8,
     parity: Parity,
 ) -> Result<Box<dyn SerialPort>> {
-    let mut port = serialport::new(port_name, baud_rate)
+    let port = serialport::new(port_name, baud_rate)
         .data_bits(parse_data_bits(data_bits)?)
         .stop_bits(parse_stop_bits(stop_bits)?)
         .parity(parity.into())
@@ -86,7 +85,10 @@ fn parse_data_bits(bits: u8) -> Result<serialport::DataBits> {
         6 => Ok(serialport::DataBits::Six),
         7 => Ok(serialport::DataBits::Seven),
         8 => Ok(serialport::DataBits::Eight),
-        _ => Err(anyhow::anyhow!("Invalid data bits: {}. Must be 5, 6, 7, or 8", bits)),
+        _ => Err(anyhow::anyhow!(
+            "Invalid data bits: {}. Must be 5, 6, 7, or 8",
+            bits
+        )),
     }
 }
 
@@ -94,7 +96,10 @@ fn parse_stop_bits(bits: u8) -> Result<serialport::StopBits> {
     match bits {
         1 => Ok(serialport::StopBits::One),
         2 => Ok(serialport::StopBits::Two),
-        _ => Err(anyhow::anyhow!("Invalid stop bits: {}. Must be 1 or 2", bits)),
+        _ => Err(anyhow::anyhow!(
+            "Invalid stop bits: {}. Must be 1 or 2",
+            bits
+        )),
     }
 }
 
@@ -108,26 +113,23 @@ impl From<Parity> for serialport::Parity {
     }
 }
 
-/// Read from serial port
-pub fn read_from_port(port: &mut dyn SerialPort, buffer: &mut [u8]) -> Result<usize> {
-    Ok(port.read(buffer)?)
-}
-
-/// Write to serial port
-pub fn write_to_port(port: &mut dyn SerialPort, data: &[u8]) -> Result<()> {
-    port.write_all(data)?;
-    port.flush()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parity_maps_to_serialport_parity() {
-        assert_eq!(serialport::Parity::from(Parity::None), serialport::Parity::None);
-        assert_eq!(serialport::Parity::from(Parity::Odd), serialport::Parity::Odd);
-        assert_eq!(serialport::Parity::from(Parity::Even), serialport::Parity::Even);
+        assert_eq!(
+            serialport::Parity::from(Parity::None),
+            serialport::Parity::None
+        );
+        assert_eq!(
+            serialport::Parity::from(Parity::Odd),
+            serialport::Parity::Odd
+        );
+        assert_eq!(
+            serialport::Parity::from(Parity::Even),
+            serialport::Parity::Even
+        );
     }
 }

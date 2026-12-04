@@ -1,76 +1,47 @@
-# Scat - Serial CAT
+# scat
 
-A cross-platform CLI serial port tool for hardware developers. Similar to [tio](https://github.com/tio/tio), designed for connecting to microcontroller-based devices via USB-UART adapters.
+A serial and RTT terminal for embedded developers. Inspired by
+[tio](https://github.com/tio/tio): no menus, sensible defaults, and it
+copes with boards that reset and re-enumerate. RTT through
+[probe-rs](https://probe.rs) will work the same way as a serial port.
 
-## Features (Planned)
+> **Status: early alpha.** Only port listing and argument parsing work
+> today. The interactive terminal (milestone M1) is in progress. See
+> [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) and the
+> [milestones](https://github.com/golovinengineer/scat/milestones).
 
-- **Cross-platform**: Works on Linux, macOS, and Windows
-- **Simple CLI**: Easy-to-use command-line interface
-- **Hardware-friendly**: Designed for embedded developers
-- **Real-time monitoring**: Live data streaming from serial devices
-- **Multiple view modes**: Plain text, hex dump, and more
-- **Flexible configuration**: Baud rate, data bits, stop bits, parity
-- **Port discovery**: List and identify connected USB devices
-- **Session logging**: Record serial communication sessions
-- **Keyboard shortcuts**: Quick commands and macros
+## Planned
 
-## Quick Start
+- Serial terminal with a `Ctrl-T` command key, local echo, line-ending mapping, hex view
+- Auto-reconnect when a USB device resets, matched by USB serial number
+- Port picker and board detection (CH340, CP210x, FTDI, ST-Link VCP, ESP32 USB-JTAG, ...)
+- Timestamps, log-level colouring, session logging
+- RTT via probe-rs (on by default, `--no-default-features` builds serial only)
+- defmt decoding over RTT and serial
+- Flash, reset and attach in one step (`cargo run` runner)
+- MCUmgr/SMP image management for MCUboot apps
 
-### Build
+## Install
 
 ```bash
-cargo build --release
+cargo install scat --version 0.1.0-alpha.1
 ```
 
-### Usage
+On Linux, install `pkg-config` and `libudev-dev` (Debian/Ubuntu) or
+`systemd-devel` (Fedora) first.
 
-List available serial ports:
-```bash
-./target/release/scat --list
-```
-
-Connect to a device:
-```bash
-./target/release/scat /dev/ttyUSB0
-# or Windows:
-./target/release/scat COM3
-```
-
-Specify baud rate and other parameters:
-```bash
-scat /dev/ttyUSB0 --baud 9600 --data-bits 8 --stop-bits 1
-```
-
-### Help
+## Usage
 
 ```bash
+scat --list                 # list serial ports
+scat /dev/ttyACM0           # connect at 115200 8N1
+scat COM3 --baud 921600     # Windows
 scat --help
 ```
 
-## Development
-
-See [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) for the detailed roadmap and implementation phases.
-
-### Project Structure
-
-- `src/main.rs` - CLI argument parsing and entry point
-- `src/serial.rs` - Serial port communication logic
-- `src/ui.rs` - Terminal UI and user interaction
-
-## Dependencies
-
-- **serialport** - Cross-platform serial port access
-- **clap** - Command-line argument parsing
-- **anyhow** - Error handling
-- **crossterm** - Terminal manipulation
-
-## Status
-
-Currently in MVP development phase (Phase 1).
-
 ## License
 
-Apache License 2.0 - See [LICENSE](LICENSE) file for details.
+Apache License 2.0. See [LICENSE](LICENSE).
 
 ## Author
 
