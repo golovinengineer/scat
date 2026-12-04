@@ -17,6 +17,8 @@ use serialport::SerialPort;
 use std::io::{Read, Write};
 use std::time::Duration;
 
+use crate::Parity;
+
 /// List all available serial ports
 pub fn list_ports() -> Result<()> {
     let ports = serialport::available_ports()?;
@@ -62,11 +64,12 @@ pub fn open_port(
     baud_rate: u32,
     data_bits: u8,
     stop_bits: u8,
+    parity: Parity,
 ) -> Result<Box<dyn SerialPort>> {
     let mut port = serialport::new(port_name, baud_rate)
         .data_bits(parse_data_bits(data_bits)?)
         .stop_bits(parse_stop_bits(stop_bits)?)
-        .parity(serialport::Parity::None)
+        .parity(parity.into())
         .flow_control(serialport::FlowControl::None)
         .timeout(Duration::from_millis(100))
         .open()?;
@@ -95,6 +98,16 @@ fn parse_stop_bits(bits: u8) -> Result<serialport::StopBits> {
     }
 }
 
+impl From<Parity> for serialport::Parity {
+    fn from(parity: Parity) -> Self {
+        match parity {
+            Parity::None => serialport::Parity::None,
+            Parity::Odd => serialport::Parity::Odd,
+            Parity::Even => serialport::Parity::Even,
+        }
+    }
+}
+
 /// Read from serial port
 pub fn read_from_port(port: &mut dyn SerialPort, buffer: &mut [u8]) -> Result<usize> {
     Ok(port.read(buffer)?)
@@ -105,4 +118,16 @@ pub fn write_to_port(port: &mut dyn SerialPort, data: &[u8]) -> Result<()> {
     port.write_all(data)?;
     port.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parity_maps_to_serialport_parity() {
+        assert_eq!(serialport::Parity::from(Parity::None), serialport::Parity::None);
+        assert_eq!(serialport::Parity::from(Parity::Odd), serialport::Parity::Odd);
+        assert_eq!(serialport::Parity::from(Parity::Even), serialport::Parity::Even);
+    }
 }

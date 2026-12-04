@@ -30,7 +30,7 @@ pub fn run(port_name: &str, baud_rate: u32, data_bits: u8, stop_bits: u8, parity
     execute!(stdout, EnterAlternateScreen)?;
 
     // Open serial port
-    let mut serial_port = serial::open_port(port_name, baud_rate, data_bits, stop_bits)?;
+    let mut serial_port = serial::open_port(port_name, baud_rate, data_bits, stop_bits, parity)?;
     
     println!("Connected to {} at {} baud", port_name, baud_rate);
     println!("Press Ctrl+C to exit");
