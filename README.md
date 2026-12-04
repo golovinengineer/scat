@@ -63,7 +63,6 @@ See [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) for the detailed roadmap and impl
 - **clap** - Command-line argument parsing
 - **anyhow** - Error handling
 - **crossterm** - Terminal manipulation
-- **tokio** - Async runtime for concurrent operations
 
 ## Status
 

@@ -13,9 +13,8 @@
 // limitations under the License.
 
 use anyhow::Result;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
-use crossterm::execute;
-use std::io::{self, Read, Write};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use std::io::{Read, Write};
 use std::thread;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -24,17 +23,15 @@ use crate::serial;
 use crate::Parity;
 
 pub fn run(port_name: &str, baud_rate: u32, data_bits: u8, stop_bits: u8, parity: Parity) -> Result<()> {
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-
     // Open serial port
     let mut serial_port = serial::open_port(port_name, baud_rate, data_bits, stop_bits, parity)?;
     
     println!("Connected to {} at {} baud", port_name, baud_rate);
     println!("Press Ctrl+C to exit");
-    println!("");
+    println!();
+
+    // Setup terminal
+    enable_raw_mode()?;
 
     // Placeholder: In a full implementation, this would:
     // - Spawn a thread to read from serial port
@@ -46,7 +43,6 @@ pub fn run(port_name: &str, baud_rate: u32, data_bits: u8, stop_bits: u8, parity
 
     // Cleanup
     disable_raw_mode()?;
-    execute!(stdout, LeaveAlternateScreen)?;
 
     Ok(())
 }
