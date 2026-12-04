@@ -33,7 +33,10 @@ impl std::str::FromStr for Parity {
             "none" => Ok(Parity::None),
             "odd" => Ok(Parity::Odd),
             "even" => Ok(Parity::Even),
-            _ => Err(format!("Invalid parity: {}. Must be 'none', 'odd', or 'even'", s)),
+            _ => Err(format!(
+                "Invalid parity: {}. Must be 'none', 'odd', or 'even'",
+                s
+            )),
         }
     }
 }
@@ -79,7 +82,13 @@ fn main() -> Result<()> {
         anyhow::anyhow!("No port specified. Use 'scat --list' to see available ports or provide port as argument.")
     })?;
 
-    ui::run(&port, args.baud, args.data_bits, args.stop_bits, args.parity)?;
+    ui::run(
+        &port,
+        args.baud,
+        args.data_bits,
+        args.stop_bits,
+        args.parity,
+    )?;
 
     Ok(())
 }
