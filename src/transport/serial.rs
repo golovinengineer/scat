@@ -14,69 +14,108 @@
 
 use anyhow::Result;
 use serialport::SerialPort;
+use std::io;
 use std::time::Duration;
 
+use super::{Controls, Transport};
 use crate::cli::{DataBits, Parity, StopBits};
 
-/// List all available serial ports
-pub fn list_ports() -> Result<()> {
-    let ports = serialport::available_ports()?;
+pub struct SerialTransport {
+    builder: serialport::SerialPortBuilder,
+    port: Box<dyn SerialPort>,
+    description: String,
+}
 
-    if ports.is_empty() {
-        println!("No serial ports found");
-        return Ok(());
+impl SerialTransport {
+    pub fn open(
+        port_name: &str,
+        baud_rate: u32,
+        data_bits: DataBits,
+        stop_bits: StopBits,
+        parity: Parity,
+    ) -> Result<Self> {
+        let builder = serialport::new(port_name, baud_rate)
+            .data_bits(data_bits.into())
+            .stop_bits(stop_bits.into())
+            .parity(parity.into())
+            .flow_control(serialport::FlowControl::None)
+            .timeout(Duration::from_millis(100));
+        let port = builder.clone().open()?;
+
+        let _ = port.clear(serialport::ClearBuffer::All);
+
+        let description = format!(
+            "{} {} {}{}{}",
+            port_name,
+            baud_rate,
+            u8::from(serialport::DataBits::from(data_bits)),
+            match parity {
+                Parity::None => 'N',
+                Parity::Odd => 'O',
+                Parity::Even => 'E',
+            },
+            u8::from(serialport::StopBits::from(stop_bits))
+        );
+
+        Ok(Self {
+            builder,
+            port,
+            description,
+        })
     }
+}
 
-    println!("Available serial ports:");
-    for port in ports {
-        match port.port_type {
-            serialport::SerialPortType::UsbPort(info) => {
-                println!(
-                    "  {} - USB (VID: {:04X}, PID: {:04X})",
-                    port.port_name, info.vid, info.pid
-                );
-                if let Some(manufacturer) = info.manufacturer {
-                    println!("    Manufacturer: {}", manufacturer);
-                }
-                if let Some(product) = info.product {
-                    println!("    Product: {}", product);
-                }
+impl Transport for SerialTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.port.read(buf) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(0)
             }
-            serialport::SerialPortType::PciPort => {
-                println!("  {} - PCI", port.port_name);
-            }
-            serialport::SerialPortType::BluetoothPort => {
-                println!("  {} - Bluetooth", port.port_name);
-            }
-            _ => {
-                println!("  {}", port.port_name);
-            }
+            result => result,
         }
     }
 
-    Ok(())
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.port.write_all(data)
+    }
+
+    fn describe(&self) -> String {
+        self.description.clone()
+    }
+
+    fn reconnect(&mut self) -> anyhow::Result<()> {
+        self.port = self.builder.clone().open()?;
+        Ok(())
+    }
+
+    fn controls(&mut self) -> Option<&mut dyn Controls> {
+        Some(self)
+    }
 }
 
-/// Open a serial port with specified parameters
-pub fn open_port(
-    port_name: &str,
-    baud_rate: u32,
-    data_bits: DataBits,
-    stop_bits: StopBits,
-    parity: Parity,
-) -> Result<Box<dyn SerialPort>> {
-    let port = serialport::new(port_name, baud_rate)
-        .data_bits(data_bits.into())
-        .stop_bits(stop_bits.into())
-        .parity(parity.into())
-        .flow_control(serialport::FlowControl::None)
-        .timeout(Duration::from_millis(100))
-        .open()?;
+impl Controls for SerialTransport {
+    fn set_dtr(&mut self, on: bool) -> io::Result<()> {
+        self.port
+            .write_data_terminal_ready(on)
+            .map_err(io::Error::from)
+    }
 
-    // Clear any pending data
-    let _ = port.clear(serialport::ClearBuffer::All);
+    fn set_rts(&mut self, on: bool) -> io::Result<()> {
+        self.port.write_request_to_send(on).map_err(io::Error::from)
+    }
 
-    Ok(port)
+    fn set_break(&mut self, on: bool) -> io::Result<()> {
+        if on {
+            self.port.set_break().map_err(io::Error::from)
+        } else {
+            self.port.clear_break().map_err(io::Error::from)
+        }
+    }
 }
 
 impl From<DataBits> for serialport::DataBits {
