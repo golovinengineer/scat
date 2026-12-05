@@ -17,20 +17,10 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::thread;
 use std::time::Duration;
 
-use crate::cli::{DataBits, Parity, StopBits};
-use crate::serial;
+use crate::transport::Transport;
 
-pub fn run(
-    port_name: &str,
-    baud_rate: u32,
-    data_bits: DataBits,
-    stop_bits: StopBits,
-    parity: Parity,
-) -> Result<()> {
-    // Open serial port
-    let _serial_port = serial::open_port(port_name, baud_rate, data_bits, stop_bits, parity)?;
-
-    println!("Connected to {} at {} baud", port_name, baud_rate);
+pub fn run(transport: Box<dyn Transport>) -> Result<()> {
+    println!("Connected to {}", transport.describe());
     println!("Press Ctrl+C to exit");
     println!();
 

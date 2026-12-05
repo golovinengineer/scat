@@ -16,8 +16,9 @@ use anyhow::Result;
 use clap::Parser;
 
 mod cli;
-mod serial;
-mod ui;
+mod discover;
+mod session;
+mod transport;
 
 use cli::Args;
 
@@ -25,7 +26,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     if args.list {
-        serial::list_ports()?;
+        discover::list_ports()?;
         return Ok(());
     }
 
@@ -33,13 +34,14 @@ fn main() -> Result<()> {
         anyhow::anyhow!("No port specified. Use 'scat --list' to see available ports or provide port as argument.")
     })?;
 
-    ui::run(
+    let transport = transport::serial::SerialTransport::open(
         &port,
         args.baud,
         args.data_bits,
         args.stop_bits,
         args.parity,
     )?;
+    session::run(Box::new(transport))?;
 
     Ok(())
 }
