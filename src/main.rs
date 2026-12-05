@@ -18,6 +18,7 @@ use clap::Parser;
 mod cli;
 mod discover;
 mod session;
+mod term;
 mod transport;
 
 use cli::Args;
