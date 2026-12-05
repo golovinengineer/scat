@@ -1,0 +1,71 @@
+// Copyright 2025 Sergey Golovin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use clap::{Parser, ValueEnum};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Parity {
+    None,
+    Odd,
+    Even,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum DataBits {
+    #[value(name = "5")]
+    Five,
+    #[value(name = "6")]
+    Six,
+    #[value(name = "7")]
+    Seven,
+    #[value(name = "8")]
+    Eight,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum StopBits {
+    #[value(name = "1")]
+    One,
+    #[value(name = "2")]
+    Two,
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "scat")]
+#[command(about = "Serial CAT - A cross-platform CLI serial port tool for hardware developers", long_about = None)]
+#[command(version)]
+pub struct Args {
+    /// Serial port device path (e.g., /dev/ttyUSB0, COM3)
+    pub port: Option<String>,
+
+    /// Baud rate
+    #[arg(short, long, default_value = "115200")]
+    pub baud: u32,
+
+    /// Data bits
+    #[arg(long, default_value = "8")]
+    pub data_bits: DataBits,
+
+    /// Stop bits
+    #[arg(long, default_value = "1")]
+    pub stop_bits: StopBits,
+
+    /// Parity
+    #[arg(long, default_value = "none", ignore_case = true)]
+    pub parity: Parity,
+
+    /// List available serial ports
+    #[arg(short, long)]
+    pub list: bool,
+}

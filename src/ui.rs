@@ -17,14 +17,14 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::thread;
 use std::time::Duration;
 
+use crate::cli::{DataBits, Parity, StopBits};
 use crate::serial;
-use crate::Parity;
 
 pub fn run(
     port_name: &str,
     baud_rate: u32,
-    data_bits: u8,
-    stop_bits: u8,
+    data_bits: DataBits,
+    stop_bits: StopBits,
     parity: Parity,
 ) -> Result<()> {
     // Open serial port

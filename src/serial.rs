@@ -16,7 +16,7 @@ use anyhow::Result;
 use serialport::SerialPort;
 use std::time::Duration;
 
-use crate::Parity;
+use crate::cli::{DataBits, Parity, StopBits};
 
 /// List all available serial ports
 pub fn list_ports() -> Result<()> {
@@ -61,13 +61,13 @@ pub fn list_ports() -> Result<()> {
 pub fn open_port(
     port_name: &str,
     baud_rate: u32,
-    data_bits: u8,
-    stop_bits: u8,
+    data_bits: DataBits,
+    stop_bits: StopBits,
     parity: Parity,
 ) -> Result<Box<dyn SerialPort>> {
     let port = serialport::new(port_name, baud_rate)
-        .data_bits(parse_data_bits(data_bits)?)
-        .stop_bits(parse_stop_bits(stop_bits)?)
+        .data_bits(data_bits.into())
+        .stop_bits(stop_bits.into())
         .parity(parity.into())
         .flow_control(serialport::FlowControl::None)
         .timeout(Duration::from_millis(100))
@@ -79,27 +79,23 @@ pub fn open_port(
     Ok(port)
 }
 
-fn parse_data_bits(bits: u8) -> Result<serialport::DataBits> {
-    match bits {
-        5 => Ok(serialport::DataBits::Five),
-        6 => Ok(serialport::DataBits::Six),
-        7 => Ok(serialport::DataBits::Seven),
-        8 => Ok(serialport::DataBits::Eight),
-        _ => Err(anyhow::anyhow!(
-            "Invalid data bits: {}. Must be 5, 6, 7, or 8",
-            bits
-        )),
+impl From<DataBits> for serialport::DataBits {
+    fn from(data_bits: DataBits) -> Self {
+        match data_bits {
+            DataBits::Five => serialport::DataBits::Five,
+            DataBits::Six => serialport::DataBits::Six,
+            DataBits::Seven => serialport::DataBits::Seven,
+            DataBits::Eight => serialport::DataBits::Eight,
+        }
     }
 }
 
-fn parse_stop_bits(bits: u8) -> Result<serialport::StopBits> {
-    match bits {
-        1 => Ok(serialport::StopBits::One),
-        2 => Ok(serialport::StopBits::Two),
-        _ => Err(anyhow::anyhow!(
-            "Invalid stop bits: {}. Must be 1 or 2",
-            bits
-        )),
+impl From<StopBits> for serialport::StopBits {
+    fn from(stop_bits: StopBits) -> Self {
+        match stop_bits {
+            StopBits::One => serialport::StopBits::One,
+            StopBits::Two => serialport::StopBits::Two,
+        }
     }
 }
 
@@ -130,6 +126,38 @@ mod tests {
         assert_eq!(
             serialport::Parity::from(Parity::Even),
             serialport::Parity::Even
+        );
+    }
+
+    #[test]
+    fn data_bits_maps_to_serialport_data_bits() {
+        assert_eq!(
+            serialport::DataBits::from(DataBits::Five),
+            serialport::DataBits::Five
+        );
+        assert_eq!(
+            serialport::DataBits::from(DataBits::Six),
+            serialport::DataBits::Six
+        );
+        assert_eq!(
+            serialport::DataBits::from(DataBits::Seven),
+            serialport::DataBits::Seven
+        );
+        assert_eq!(
+            serialport::DataBits::from(DataBits::Eight),
+            serialport::DataBits::Eight
+        );
+    }
+
+    #[test]
+    fn stop_bits_maps_to_serialport_stop_bits() {
+        assert_eq!(
+            serialport::StopBits::from(StopBits::One),
+            serialport::StopBits::One
+        );
+        assert_eq!(
+            serialport::StopBits::from(StopBits::Two),
+            serialport::StopBits::Two
         );
     }
 }
