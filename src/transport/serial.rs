@@ -39,7 +39,7 @@ impl SerialTransport {
             .stop_bits(stop_bits.into())
             .parity(parity.into())
             .flow_control(serialport::FlowControl::None)
-            .timeout(Duration::from_millis(100));
+            .timeout(Duration::from_millis(10));
         let port = builder.clone().open()?;
 
         let _ = port.clear(serialport::ClearBuffer::All);
@@ -81,7 +81,19 @@ impl Transport for SerialTransport {
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        self.port.write_all(data)
+        let mut rest = data;
+        while !rest.is_empty() {
+            match self.port.write(rest) {
+                Ok(n) => rest = &rest[n..],
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn describe(&self) -> String {
