@@ -16,30 +16,32 @@ pub mod serial;
 
 use std::io;
 
-#[allow(dead_code)] // used by the session loop (#7)
 pub trait Transport: Send {
     /// A timeout returns Ok(0).
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
     /// Short description for the status line.
     fn describe(&self) -> String;
+    #[allow(dead_code)] // #14
     fn reconnect(&mut self) -> anyhow::Result<()>;
+    #[allow(dead_code)] // #17
     fn controls(&mut self) -> Option<&mut dyn Controls> {
         None
     }
 }
 
-#[allow(dead_code)] // used by the session loop (#7)
+#[allow(dead_code)] // #17
 pub trait Controls {
     fn set_dtr(&mut self, on: bool) -> io::Result<()>;
     fn set_rts(&mut self, on: bool) -> io::Result<()>;
     fn set_break(&mut self, on: bool) -> io::Result<()>;
 }
 
-#[allow(dead_code)] // used by the session loop (#7)
 pub enum TransportEvent {
     Data(Vec<u8>),
+    #[allow(dead_code)] // #14
     Disconnected,
+    #[allow(dead_code)] // #14
     Reconnected,
     Error(io::Error),
 }
