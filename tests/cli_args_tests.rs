@@ -59,6 +59,17 @@ fn test_list_short_flag() {
     cmd.assert().success();
 }
 
+#[cfg(unix)]
+#[test]
+fn test_missing_port_has_helpful_error() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.arg("/dev/scat-does-not-exist");
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("not found"))
+        .stderr(predicate::str::contains("scat --list"));
+}
+
 #[test]
 fn test_no_port_specified_error() {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
