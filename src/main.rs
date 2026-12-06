@@ -17,6 +17,7 @@ use clap::Parser;
 
 mod cli;
 mod discover;
+mod pipeline;
 mod session;
 mod term;
 mod transport;
@@ -42,7 +43,12 @@ fn main() -> Result<()> {
         args.stop_bits,
         args.parity,
     )?;
-    session::run(Box::new(transport))?;
+    let decoder: Box<dyn pipeline::Decoder> = if args.hex {
+        Box::new(pipeline::hex::Hex::default())
+    } else {
+        Box::new(pipeline::text::Text::default())
+    };
+    session::run(Box::new(transport), decoder)?;
 
     Ok(())
 }
