@@ -32,18 +32,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let port = args.port.ok_or_else(|| {
+    let port = args.port.as_deref().ok_or_else(|| {
         anyhow::anyhow!("No port specified. Use 'scat --list' to see available ports or provide port as argument.")
     })?;
 
     let transport = transport::serial::SerialTransport::open(
-        &port,
+        port,
         args.baud,
         args.data_bits,
         args.stop_bits,
         args.parity,
     )?;
-    session::run(Box::new(transport), args.hex)?;
+    session::run(Box::new(transport), &args)?;
 
     Ok(())
 }
