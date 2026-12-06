@@ -17,7 +17,15 @@ fn test_help_flag() {
         .stdout(predicate::str::contains("--send-eol"))
         .stdout(predicate::str::contains("--map"))
         .stdout(predicate::str::contains("--echo"))
-        .stdout(predicate::str::contains("--backspace"));
+        .stdout(predicate::str::contains("--backspace"))
+        .stdout(predicate::str::contains("--timeout"));
+}
+
+#[test]
+fn test_invalid_timeout_value() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.args(["--timeout", "bogus"]);
+    cmd.assert().failure();
 }
 
 #[test]
