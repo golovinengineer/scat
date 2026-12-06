@@ -12,7 +12,8 @@ fn test_help_flag() {
         .stdout(predicate::str::contains("Serial CAT"))
         .stdout(predicate::str::contains("--baud"))
         .stdout(predicate::str::contains("--data-bits"))
-        .stdout(predicate::str::contains("--stop-bits"));
+        .stdout(predicate::str::contains("--stop-bits"))
+        .stdout(predicate::str::contains("--hex"));
 }
 
 #[test]

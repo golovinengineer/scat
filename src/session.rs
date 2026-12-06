@@ -14,9 +14,11 @@
 
 use anyhow::Result;
 use std::io::{self, Write};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
+use std::time::{Duration, Instant};
 
+use crate::pipeline::Decoder;
 use crate::term::{key_to_bytes, RawMode};
 use crate::transport::{Transport, TransportEvent};
 
@@ -26,7 +28,8 @@ enum Event {
     Quit,
 }
 
-pub fn run(mut transport: Box<dyn Transport>) -> Result<()> {
+pub fn run(mut transport: Box<dyn Transport>, mut decoder: Box<dyn Decoder>) -> Result<()> {
+    const IDLE: Duration = Duration::from_millis(50);
     println!(
         "Connected to {}. Press Ctrl-T q to quit.",
         transport.describe()
@@ -85,18 +88,32 @@ pub fn run(mut transport: Box<dyn Transport>) -> Result<()> {
 
     let mut prefix = false;
     let mut stdout = io::stdout().lock();
-    for ev in rx {
+    let mut text = String::new();
+    let mut flush_at: Option<Instant> = None;
+    let result = loop {
+        let timeout = flush_at.map_or(Duration::MAX, |t| {
+            t.saturating_duration_since(Instant::now())
+        });
+        let ev = match rx.recv_timeout(timeout) {
+            Ok(ev) => ev,
+            Err(RecvTimeoutError::Timeout) => {
+                decoder.flush(&mut text);
+                show(&mut stdout, &mut text)?;
+                flush_at = None;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break Ok(()),
+        };
+
         match ev {
             Event::Device(TransportEvent::Data(data)) => {
-                // The Windows console rejects invalid UTF-8.
-                #[cfg(windows)]
-                let data = String::from_utf8_lossy(&data).into_owned().into_bytes();
-                stdout.write_all(&data)?;
-                stdout.flush()?;
+                decoder.decode(&data, &mut text);
+                show(&mut stdout, &mut text)?;
+                flush_at = Some(Instant::now() + IDLE);
             }
-            Event::Device(TransportEvent::Error(e)) => return Err(e.into()),
+            Event::Device(TransportEvent::Error(e)) => break Err(e.into()),
             Event::Device(_) => {}
-            Event::Quit => break,
+            Event::Quit => break Ok(()),
             Event::Input(crossterm::event::Event::Key(key)) => {
                 let Some(data) = key_to_bytes(key) else {
                     continue;
@@ -104,7 +121,7 @@ pub fn run(mut transport: Box<dyn Transport>) -> Result<()> {
                 if prefix {
                     prefix = false;
                     if data == b"q" {
-                        break;
+                        break Ok(());
                     }
                     if data == [0x14] {
                         let _ = out_tx.send(data);
@@ -117,6 +134,14 @@ pub fn run(mut transport: Box<dyn Transport>) -> Result<()> {
             }
             Event::Input(_) => {}
         }
-    }
-    Ok(())
+    };
+    decoder.flush(&mut text);
+    show(&mut stdout, &mut text)?;
+    result
+}
+
+fn show(out: &mut impl Write, text: &mut String) -> io::Result<()> {
+    out.write_all(text.as_bytes())?;
+    text.clear();
+    out.flush()
 }

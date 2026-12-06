@@ -68,4 +68,8 @@ pub struct Args {
     /// List available serial ports
     #[arg(short, long)]
     pub list: bool,
+
+    /// Show incoming data as a hex dump
+    #[arg(long)]
+    pub hex: bool,
 }
