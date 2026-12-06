@@ -18,7 +18,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::pipeline;
+use crate::cli::{Args, Backspace, Eol, Map};
+use crate::pipeline::{self, Decoder};
 use crate::term::{key_to_bytes, RawMode};
 use crate::transport::{Transport, TransportEvent};
 
@@ -27,6 +28,7 @@ enum Command {
     Help,
     Clear,
     Hex,
+    Echo,
     Stats,
     SendPrefix,
 }
@@ -37,6 +39,7 @@ const COMMANDS: &[(u8, Command, &str)] = &[
     (b'q', Command::Quit, "quit"),
     (b'?', Command::Help, "show this help"),
     (b'c', Command::Clear, "clear the screen"),
+    (b'e', Command::Echo, "toggle local echo"),
     (b'h', Command::Hex, "toggle hex view"),
     (b's', Command::Stats, "show RX/TX bytes and uptime"),
     (PREFIX, Command::SendPrefix, "send a literal Ctrl-T"),
@@ -48,8 +51,10 @@ enum Event {
     Quit,
 }
 
-pub fn run(mut transport: Box<dyn Transport>, mut hex: bool) -> Result<()> {
+pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
     const IDLE: Duration = Duration::from_millis(50);
+    let mut hex = args.hex;
+    let mut echo = args.echo;
     println!(
         "Connected to {}. Ctrl-T ? for help, Ctrl-T q to quit.",
         transport.describe()
@@ -133,7 +138,7 @@ pub fn run(mut transport: Box<dyn Transport>, mut hex: bool) -> Result<()> {
         match ev {
             Event::Device(TransportEvent::Data(data)) => {
                 rx_bytes += data.len() as u64;
-                decoder.decode(&data, &mut text);
+                display(decoder.as_mut(), &args.map, hex, &data, &mut text);
                 show(&mut stdout, &mut text, &mut line_start)?;
                 flush_at = Some(Instant::now() + IDLE);
             }
@@ -148,7 +153,13 @@ pub fn run(mut transport: Box<dyn Transport>, mut hex: bool) -> Result<()> {
                     if data == [PREFIX] {
                         prefix = true;
                     } else {
+                        let data = map_outgoing(args, data);
                         tx_bytes += data.len() as u64;
+                        if echo {
+                            display(decoder.as_mut(), &args.map, hex, &data, &mut text);
+                            show(&mut stdout, &mut text, &mut line_start)?;
+                            flush_at = Some(Instant::now() + IDLE);
+                        }
                         let _ = out_tx.send(data);
                     }
                 } else {
@@ -189,6 +200,18 @@ pub fn run(mut transport: Box<dyn Transport>, mut hex: bool) -> Result<()> {
                                 if hex { "hex view: on" } else { "hex view: off" },
                             )?;
                         }
+                        Command::Echo => {
+                            echo = !echo;
+                            notice(
+                                &mut stdout,
+                                &mut line_start,
+                                if echo {
+                                    "local echo: on"
+                                } else {
+                                    "local echo: off"
+                                },
+                            )?;
+                        }
                         Command::Stats => {
                             let s = started.elapsed().as_secs();
                             notice(
@@ -217,6 +240,50 @@ pub fn run(mut transport: Box<dyn Transport>, mut hex: bool) -> Result<()> {
     result
 }
 
+/// Applies the incoming `--map` rules to device bytes (text view only).
+fn map_incoming(map: &[Map], data: &[u8]) -> Vec<u8> {
+    let mut mapped = Vec::with_capacity(data.len());
+    for &byte in data {
+        if byte == b'\r' && map.contains(&Map::Igncr) {
+            continue;
+        }
+        let byte = if byte == b'\r' && map.contains(&Map::Icrnl) {
+            b'\n'
+        } else {
+            byte
+        };
+        if byte == b'\n' && map.contains(&Map::Inlcrnl) {
+            mapped.extend_from_slice(b"\r\n");
+        } else {
+            mapped.push(byte);
+        }
+    }
+    mapped
+}
+
+/// Applies --send-eol and --backspace to the bytes of one key.
+fn map_outgoing(args: &Args, data: Vec<u8>) -> Vec<u8> {
+    if data == b"\r" {
+        match args.send_eol {
+            Eol::Cr => b"\r".to_vec(),
+            Eol::Lf => b"\n".to_vec(),
+            Eol::Crlf => b"\r\n".to_vec(),
+        }
+    } else if data == [0x7f] && args.backspace == Backspace::Bs {
+        vec![0x08]
+    } else {
+        data
+    }
+}
+
+fn display(decoder: &mut dyn Decoder, map: &[Map], hex: bool, data: &[u8], text: &mut String) {
+    if hex || map.is_empty() {
+        decoder.decode(data, text);
+    } else {
+        decoder.decode(&map_incoming(map, data), text);
+    }
+}
+
 fn show(out: &mut impl Write, text: &mut String, line_start: &mut bool) -> io::Result<()> {
     if !text.is_empty() {
         *line_start = text.ends_with('\n');
@@ -239,11 +306,36 @@ fn notice(out: &mut impl Write, line_start: &mut bool, msg: &str) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     fn command_keys_are_unique() {
         for (index, (key, _, _)) in COMMANDS.iter().enumerate() {
             assert!(!COMMANDS[..index].iter().any(|(other, _, _)| key == other));
         }
+    }
+
+    #[test]
+    fn maps_incoming_bytes() {
+        assert_eq!(map_incoming(&[], b"a\rb"), b"a\rb");
+        assert_eq!(map_incoming(&[Map::Icrnl], b"a\rb"), b"a\nb");
+        assert_eq!(map_incoming(&[Map::Igncr], b"a\r\nb"), b"a\nb");
+        assert_eq!(map_incoming(&[Map::Inlcrnl], b"a\nb"), b"a\r\nb");
+        assert_eq!(map_incoming(&[Map::Icrnl, Map::Inlcrnl], b"\r"), b"\r\n");
+    }
+
+    #[test]
+    fn maps_outgoing_bytes() {
+        let cr = Args::parse_from(["scat", "--send-eol", "cr", "--backspace", "del"]);
+        let lf = Args::parse_from(["scat", "--send-eol", "lf"]);
+        let crlf = Args::parse_from(["scat", "--send-eol", "crlf"]);
+        let bs = Args::parse_from(["scat", "--backspace", "bs"]);
+
+        assert_eq!(map_outgoing(&cr, b"\r".to_vec()), b"\r");
+        assert_eq!(map_outgoing(&lf, b"\r".to_vec()), b"\n");
+        assert_eq!(map_outgoing(&crlf, b"\r".to_vec()), b"\r\n");
+        assert_eq!(map_outgoing(&cr, vec![0x7f]), [0x7f]);
+        assert_eq!(map_outgoing(&bs, vec![0x7f]), [0x08]);
+        assert_eq!(map_outgoing(&cr, b"x".to_vec()), b"x");
     }
 }

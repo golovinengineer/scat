@@ -13,7 +13,18 @@ fn test_help_flag() {
         .stdout(predicate::str::contains("--baud"))
         .stdout(predicate::str::contains("--data-bits"))
         .stdout(predicate::str::contains("--stop-bits"))
-        .stdout(predicate::str::contains("--hex"));
+        .stdout(predicate::str::contains("--hex"))
+        .stdout(predicate::str::contains("--send-eol"))
+        .stdout(predicate::str::contains("--map"))
+        .stdout(predicate::str::contains("--echo"))
+        .stdout(predicate::str::contains("--backspace"));
+}
+
+#[test]
+fn test_invalid_map_value() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.args(["--map", "bogus"]);
+    cmd.assert().failure();
 }
 
 #[test]

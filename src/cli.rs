@@ -41,6 +41,26 @@ pub enum StopBits {
     Two,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Eol {
+    Cr,
+    Lf,
+    Crlf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Map {
+    Icrnl,
+    Igncr,
+    Inlcrnl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Backspace {
+    Del,
+    Bs,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "scat")]
 #[command(about = "Serial CAT - A cross-platform CLI serial port tool for hardware developers", long_about = None)]
@@ -72,4 +92,20 @@ pub struct Args {
     /// Show incoming data as a hex dump
     #[arg(long)]
     pub hex: bool,
+
+    /// What Enter sends
+    #[arg(long, default_value = "cr")]
+    pub send_eol: Eol,
+
+    /// Map incoming bytes, comma-separated: icrnl (CR to LF), igncr (drop CR), inlcrnl (LF to CR LF)
+    #[arg(long, value_delimiter = ',')]
+    pub map: Vec<Map>,
+
+    /// Show typed characters locally
+    #[arg(long)]
+    pub echo: bool,
+
+    /// What Backspace sends
+    #[arg(long, default_value = "del")]
+    pub backspace: Backspace,
 }
