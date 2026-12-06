@@ -21,3 +21,11 @@ pub trait Decoder {
     /// Emit anything held back; called when the device goes idle and on exit.
     fn flush(&mut self, out: &mut String);
 }
+
+pub fn decoder(hex: bool) -> Box<dyn Decoder> {
+    if hex {
+        Box::new(hex::Hex::default())
+    } else {
+        Box::new(text::Text::default())
+    }
+}
