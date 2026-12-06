@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use anyhow::Result;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -55,12 +55,17 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
     const IDLE: Duration = Duration::from_millis(50);
     let mut hex = args.hex;
     let mut echo = args.echo;
-    println!(
-        "Connected to {}. Ctrl-T ? for help, Ctrl-T q to quit.",
-        transport.describe()
-    );
+    let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if tty {
+        println!(
+            "Connected to {}. Ctrl-T ? for help, Ctrl-T q to quit.",
+            transport.describe()
+        );
+    } else {
+        eprintln!("Connected to {}. Ctrl-C to quit.", transport.describe());
+    }
     let mut decoder = pipeline::decoder(hex);
-    let _raw = RawMode::enable()?;
+    let _raw = tty.then(RawMode::enable).transpose()?;
     let (tx, rx) = mpsc::channel::<Event>();
 
     let quit_tx = tx.clone();
@@ -97,22 +102,37 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
         }
     });
 
-    let input_tx = tx.clone();
-    thread::spawn(move || loop {
-        match crossterm::event::read() {
-            Ok(ev) => {
-                if input_tx.send(Event::Input(ev)).is_err() {
+    if tty {
+        let input_tx = tx.clone();
+        thread::spawn(move || loop {
+            match crossterm::event::read() {
+                Ok(ev) => {
+                    if input_tx.send(Event::Input(ev)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    let _ = input_tx.send(Event::Quit);
                     return;
                 }
             }
-            Err(_) => {
-                let _ = input_tx.send(Event::Quit);
-                return;
+        });
+    } else if !io::stdin().is_terminal() {
+        // A terminal stdin stays unread so `scat port > log &` isn't stopped by SIGTTIN.
+        let input_tx = out_tx.clone();
+        thread::spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = stdin.read(&mut buf) {
+                if input_tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
 
     let started = Instant::now();
+    let mut last_rx = started;
     let mut rx_bytes: u64 = 0;
     let mut tx_bytes: u64 = 0;
     let mut prefix = false;
@@ -121,12 +141,17 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
     let mut text = String::new();
     let mut flush_at: Option<Instant> = None;
     let result = loop {
-        let timeout = flush_at.map_or(Duration::MAX, |t| {
+        let deadline = args.timeout.map(|t| last_rx + t);
+        let wake = flush_at.into_iter().chain(deadline).min();
+        let timeout = wake.map_or(Duration::MAX, |t| {
             t.saturating_duration_since(Instant::now())
         });
         let ev = match rx.recv_timeout(timeout) {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break Ok(());
+                }
                 decoder.flush(&mut text);
                 show(&mut stdout, &mut text, &mut line_start)?;
                 flush_at = None;
@@ -137,6 +162,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
 
         match ev {
             Event::Device(TransportEvent::Data(data)) => {
+                last_rx = Instant::now();
                 rx_bytes += data.len() as u64;
                 display(decoder.as_mut(), &args.map, hex, &data, &mut text);
                 show(&mut stdout, &mut text, &mut line_start)?;

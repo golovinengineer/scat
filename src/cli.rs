@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use clap::{Parser, ValueEnum};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Parity {
@@ -108,4 +109,50 @@ pub struct Args {
     /// What Backspace sends
     #[arg(long, default_value = "del")]
     pub backspace: Backspace,
+
+    /// Exit after this much time without data from the device (e.g. 500ms, 2s, 1m)
+    #[arg(long, value_parser = parse_duration)]
+    pub timeout: Option<Duration>,
+}
+
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    let (number, scale) = if let Some(number) = s.strip_suffix("ms") {
+        (number, 0.001)
+    } else if let Some(number) = s.strip_suffix('s') {
+        (number, 1.0)
+    } else if let Some(number) = s.strip_suffix('m') {
+        (number, 60.0)
+    } else {
+        (s, 1.0)
+    };
+    number
+        .parse::<f64>()
+        .ok()
+        .and_then(|n| Duration::try_from_secs_f64(n * scale).ok())
+        .ok_or_else(|| format!("invalid duration '{s}': use e.g. 500ms, 2s or 1m"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations() {
+        for (input, expected) in [
+            ("500ms", Duration::from_millis(500)),
+            ("2s", Duration::from_secs(2)),
+            ("1.5s", Duration::from_millis(1500)),
+            ("1m", Duration::from_secs(60)),
+            ("3", Duration::from_secs(3)),
+        ] {
+            assert_eq!(parse_duration(input), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_durations() {
+        for input in ["abc", "-1s", "2h", ""] {
+            assert!(parse_duration(input).is_err(), "accepted {input:?}");
+        }
+    }
 }

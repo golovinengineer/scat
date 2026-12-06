@@ -43,7 +43,14 @@ fn main() -> Result<()> {
         args.stop_bits,
         args.parity,
     )?;
-    session::run(Box::new(transport), &args)?;
-
-    Ok(())
+    match session::run(Box::new(transport), &args) {
+        // A closed stdout pipe (`scat port | head`) is a normal end.
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
 }
