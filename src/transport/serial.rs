@@ -37,6 +37,13 @@ impl SerialTransport {
         stop_bits: StopBits,
         parity: Parity,
     ) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if let Some(rest) = port_name.strip_prefix("/dev/tty.") {
+            eprintln!(
+                "warning: {port_name} is a dial-in device that waits for carrier detect; use /dev/cu.{rest} instead"
+            );
+        }
+
         let builder = serialport::new(port_name, baud_rate)
             .data_bits(data_bits.into())
             .stop_bits(stop_bits.into())
@@ -128,12 +135,6 @@ fn open_error(port: &str, e: serialport::Error) -> anyhow::Error {
         #[cfg(windows)]
         ErrorKind::NoDevice => not_found_message(port),
         _ => format!("cannot open {port}: {e}"),
-    };
-
-    #[cfg(target_os = "macos")]
-    let message = match port.strip_prefix("/dev/tty.") {
-        Some(rest) => format!("{message}\nhint: use /dev/cu.{rest} for outgoing connections"),
-        None => message,
     };
 
     anyhow!(message)
