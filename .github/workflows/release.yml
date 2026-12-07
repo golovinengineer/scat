@@ -1,0 +1,169 @@
+name: Release
+
+# A pushed tag vX.Y.Z on main builds the binaries, publishes them in a GitHub
+# Release and then publishes the crate to crates.io. Run by hand, or by a pull
+# request that changes this file, it only builds: a dry run.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: version
+        run: |
+          version=$(cargo pkgid | sed 's/.*[#@]//')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [[ "$GITHUB_REF_TYPE" == tag ]] || exit 0
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the Cargo version $version"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+
+  # Archives are named scat-VERSION-TARGET, which cargo binstall finds.
+  build:
+    name: ${{ matrix.target }}
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          # musl: one static binary for every distribution, without libudev.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: scat-${{ needs.check.outputs.version }}-${{ matrix.target }}
+      TARGET: ${{ matrix.target }}
+      # A fresh Windows has no VCRUNTIME140.dll.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          mkdir -p "dist/$NAME"
+          cp LICENSE README.md "dist/$NAME/"
+          cd dist
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "../target/$TARGET/release/scat.exe" "$NAME/"
+            archive=$NAME.zip
+            7z a "$archive" "$NAME"
+          else
+            cp "../target/$TARGET/release/scat" "$NAME/"
+            archive=$NAME.tar.gz
+            tar -czf "$archive" "$NAME"
+          fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            shasum -a 256 "$archive" > "$archive.sha256"
+          else
+            sha256sum --text "$archive" > "$archive.sha256"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  github:
+    name: GitHub Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<'EOS'
+          ## Install
+
+          Download the archive for your system below, unpack it and put `scat` in
+          a folder on your `PATH`:
+
+          | System | Archive |
+          | --- | --- |
+          | macOS, Apple silicon | `aarch64-apple-darwin` |
+          | macOS, Intel | `x86_64-apple-darwin` |
+          | Windows, x64 | `x86_64-pc-windows-msvc` |
+          | Linux, x86-64 (any distribution) | `x86_64-unknown-linux-musl` |
+          | Linux, Arm64 (any distribution) | `aarch64-unknown-linux-musl` |
+
+          The binaries are not signed. If macOS blocks `scat`, run
+          `xattr -d com.apple.quarantine scat` once. If Windows SmartScreen does,
+          click **More info** → **Run anyway**.
+
+          Or build it with Rust: `cargo install scat --locked`
+          EOS
+          prerelease=()
+          if [[ "$TAG" == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "$TAG" --verify-tag \
+            --title "scat ${TAG#v}" \
+            --notes-file notes.md --generate-notes \
+            "${prerelease[@]}" \
+            dist/*
+
+  # crates.io trusts this workflow (Trusted Publishing), so there is no secret.
+  # On macOS because cargo verifies the crate by building it, which needs
+  # libudev on Linux.
+  crates-io:
+    name: crates.io
+    needs: github
+    if: github.ref_type == 'tag'
+    runs-on: macos-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

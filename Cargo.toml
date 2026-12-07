@@ -1,15 +1,15 @@
 [package]
 name = "scat"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 edition = "2021"
 authors = ["Sergey Golovin <golovinengineer@icloud.com>"]
-description = "Serial and RTT terminal for embedded developers"
+description = "Serial terminal for embedded developers"
 repository = "https://github.com/golovinengineer/scat"
 license = "Apache-2.0"
 readme = "README.md"
 keywords = ["serial", "uart", "rtt", "embedded", "terminal"]
 categories = ["command-line-utilities", "embedded", "hardware-support"]
-exclude = [".gitignore", "CONTRIBUTING.md", "DEVELOPMENT_PLAN.md", "TESTING.md"]
+exclude = [".github", ".gitignore", "CONTRIBUTING.md", "DEVELOPMENT_PLAN.md", "TESTING.md"]
 
 [dependencies]
 serialport = "4.3"
