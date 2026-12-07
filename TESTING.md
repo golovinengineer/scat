@@ -44,6 +44,14 @@ Comprehensive test suite for Step 1.2 of the development plan: CLI Argument Pars
 - ✅ All settings together with parity
 - ✅ `--list` with other arguments (other args parsed but list takes precedence)
 
+## End-to-end Tests
+
+`tests/e2e_tests.rs` runs the real `scat` binary against pseudo-terminal pairs to cover device input/output, line-ending mapping, stdin/EOF handling, closed stdout, and terminal mode. These Unix-only tests require no serial hardware. On macOS, the tests pass `--baud 0` because the serialport baud ioctl does not support pseudo-terminals and is skipped at baud 0.
+
+```bash
+cargo test --test e2e_tests
+```
+
 ## Running the Tests
 
 ```bash
