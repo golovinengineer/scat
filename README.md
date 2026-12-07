@@ -3,20 +3,19 @@
 A serial terminal for embedded developers, for Linux, macOS and Windows.
 Inspired by [tio](https://github.com/tio/tio): no menus and sensible defaults.
 
-Reconnecting to boards that reset and RTT through [probe-rs](https://probe.rs)
-come next: see [Planned](#planned) and the
+RTT through [probe-rs](https://probe.rs) comes next: see [Planned](#planned) and the
 [milestones](https://github.com/golovinengineer/scat/milestones).
 
 ## Features
 
 - Interactive serial terminal that keeps your scrollback, with a `Ctrl-T` command key
+- Auto-reconnect when a USB device resets, even if its path changes
 - Hex view, local echo, line-ending and backspace mapping
 - Works in pipes and redirects, with `--timeout` for scripts
 - Clear errors for missing, busy and permission-denied ports
 
 ## Planned
 
-- Auto-reconnect when a USB device resets, matched by USB serial number
 - Port picker and board detection (CH340, CP210x, FTDI, ST-Link VCP, ESP32 USB-JTAG, ...)
 - Timestamps, log-level colouring, session logging
 - RTT via probe-rs (on by default, `--no-default-features` builds serial only)

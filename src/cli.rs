@@ -110,6 +110,10 @@ pub struct Args {
     #[arg(long, default_value = "del")]
     pub backspace: Backspace,
 
+    /// Exit when the device disconnects instead of waiting for it to come back
+    #[arg(long)]
+    pub no_reconnect: bool,
+
     /// Exit after this much time without data from the device (e.g. 500ms, 2s, 1m)
     #[arg(long, value_parser = parse_duration)]
     pub timeout: Option<Duration>,

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -75,29 +75,32 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
     let io_tx = tx.clone();
+    let no_reconnect = args.no_reconnect;
     thread::spawn(move || {
         let mut buf = [0; 4096];
         loop {
-            for data in out_rx.try_iter() {
-                if let Err(e) = transport.write(&data) {
-                    let _ = io_tx.send(Event::Device(TransportEvent::Error(e)));
-                    return;
-                }
-            }
-            match transport.read(&mut buf) {
-                Ok(0) => {}
-                Ok(n) => {
-                    if io_tx
-                        .send(Event::Device(TransportEvent::Data(buf[..n].to_vec())))
-                        .is_err()
-                    {
+            let result = out_rx
+                .try_iter()
+                .try_for_each(|data| transport.write(&data))
+                .and_then(|()| transport.read(&mut buf));
+            let event = match result {
+                Ok(0) => continue,
+                Ok(n) => TransportEvent::Data(buf[..n].to_vec()),
+                Err(e) => {
+                    let sent = io_tx.send(Event::Device(TransportEvent::Disconnected(e)));
+                    if sent.is_err() || no_reconnect {
                         return;
                     }
+                    loop {
+                        thread::sleep(Duration::from_millis(250));
+                        if let Ok(path) = transport.reconnect() {
+                            break TransportEvent::Reconnected(path);
+                        }
+                    }
                 }
-                Err(e) => {
-                    let _ = io_tx.send(Event::Device(TransportEvent::Error(e)));
-                    return;
-                }
+            };
+            if io_tx.send(Event::Device(event)).is_err() {
+                return;
             }
         }
     });
@@ -140,6 +143,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
     let mut stdout = io::stdout().lock();
     let mut text = String::new();
     let mut flush_at: Option<Instant> = None;
+    let mut lost: Option<io::Error> = None;
     let result = loop {
         let deadline = args.timeout.map(|t| last_rx + t);
         let wake = flush_at.into_iter().chain(deadline).min();
@@ -150,7 +154,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
-                    break Ok(());
+                    break lost.map_or(Ok(()), |e| Err(anyhow!("device disconnected: {e}")));
                 }
                 decoder.flush(&mut text);
                 show(&mut stdout, &mut text, &mut line_start)?;
@@ -168,8 +172,26 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                 show(&mut stdout, &mut text, &mut line_start)?;
                 flush_at = Some(Instant::now() + IDLE);
             }
-            Event::Device(TransportEvent::Error(e)) => break Err(e.into()),
-            Event::Device(_) => {}
+            Event::Device(TransportEvent::Disconnected(e)) => {
+                decoder.flush(&mut text);
+                show(&mut stdout, &mut text, &mut line_start)?;
+                flush_at = None;
+                if args.no_reconnect {
+                    // Not an io::Error: main takes BrokenPipe for a closed stdout.
+                    break Err(anyhow!("device disconnected: {e}"));
+                }
+                marker(&mut stdout, tty, &mut line_start, "disconnected")?;
+                lost = Some(e);
+            }
+            Event::Device(TransportEvent::Reconnected(path)) => {
+                lost = None;
+                marker(
+                    &mut stdout,
+                    tty,
+                    &mut line_start,
+                    &format!("reconnected ({path})"),
+                )?;
+            }
             Event::Quit => break Ok(()),
             Event::Input(crossterm::event::Event::Key(key)) => {
                 let Some(data) = key_to_bytes(key) else {
@@ -179,6 +201,9 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                     if data == [PREFIX] {
                         prefix = true;
                     } else {
+                        if lost.is_some() {
+                            continue;
+                        }
                         let data = map_outgoing(args, data);
                         tx_bytes += data.len() as u64;
                         if echo {
@@ -252,8 +277,10 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                             )?;
                         }
                         Command::SendPrefix => {
-                            tx_bytes += 1;
-                            let _ = out_tx.send(data);
+                            if lost.is_none() {
+                                tx_bytes += 1;
+                                let _ = out_tx.send(data);
+                            }
                         }
                     }
                 }
@@ -320,10 +347,22 @@ fn show(out: &mut impl Write, text: &mut String, line_start: &mut bool) -> io::R
 }
 
 fn notice(out: &mut impl Write, line_start: &mut bool, msg: &str) -> io::Result<()> {
+    message(out, line_start, &format!("[scat] {msg}"))
+}
+
+fn marker(out: &mut impl Write, tty: bool, line_start: &mut bool, msg: &str) -> io::Result<()> {
+    if tty {
+        message(out, line_start, &format!("--- {msg} ---"))
+    } else {
+        writeln!(io::stderr(), "--- {msg} ---")
+    }
+}
+
+fn message(out: &mut impl Write, line_start: &mut bool, msg: &str) -> io::Result<()> {
     if !*line_start {
         out.write_all(b"\r\n")?;
     }
-    write!(out, "\r[scat] {msg}\r\n")?;
+    write!(out, "\r{msg}\r\n")?;
     out.flush()?;
     *line_start = true;
     Ok(())

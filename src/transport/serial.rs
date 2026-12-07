@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use anyhow::{anyhow, Result};
-use serialport::{ErrorKind, SerialPort};
+use serialport::{ErrorKind, SerialPort, SerialPortInfo, SerialPortType, UsbPortInfo};
 use std::io;
 use std::time::Duration;
 
@@ -25,8 +25,12 @@ use crate::cli::{DataBits, Parity, StopBits};
 
 pub struct SerialTransport {
     builder: serialport::SerialPortBuilder,
-    port: Box<dyn SerialPort>,
-    description: String,
+    port: Option<Box<dyn SerialPort>>,
+    original: String,
+    path: String,
+    settings: String,
+    usb: Option<UsbPortInfo>,
+    location: Option<String>,
 }
 
 impl SerialTransport {
@@ -57,9 +61,8 @@ impl SerialTransport {
 
         let _ = port.clear(serialport::ClearBuffer::All);
 
-        let description = format!(
-            "{} {} {}{}{}",
-            port_name,
+        let settings = format!(
+            "{} {}{}{}",
             baud_rate,
             u8::from(serialport::DataBits::from(data_bits)),
             match parity {
@@ -70,17 +73,119 @@ impl SerialTransport {
             u8::from(serialport::StopBits::from(stop_bits))
         );
 
+        // The path can be a symlink such as /dev/serial/by-id/...
+        #[cfg(unix)]
+        let name = std::fs::canonicalize(port_name)
+            .map_or_else(|_| port_name.into(), |p| p.to_string_lossy().into_owned());
+        #[cfg(windows)]
+        let name = port_name.trim_start_matches(r"\\.\").to_ascii_uppercase();
+        let ports = serialport::available_ports().unwrap_or_default();
+        let mut usb = ports.iter().find_map(|info| match &info.port_type {
+            SerialPortType::UsbPort(usb) if info.port_name == name => Some(usb.clone()),
+            _ => None,
+        });
+        if let Some(usb) = &mut usb {
+            // Cheap adapters share serial numbers such as "0001", which then identify nothing.
+            if ports.iter().any(|info| {
+                info.port_name != name
+                    && same_side(&info.port_name, &name)
+                    && matches!(&info.port_type, SerialPortType::UsbPort(other) if same_serial(usb, other))
+            }) {
+                usb.serial_number = None;
+            }
+        }
+        let location = usb_location(&name);
+
         Ok(Self {
             builder,
-            port,
-            description,
+            port: Some(port),
+            original: port_name.to_owned(),
+            path: port_name.to_owned(),
+            settings,
+            usb,
+            location,
         })
     }
+
+    fn port(&mut self) -> io::Result<&mut (dyn SerialPort + 'static)> {
+        self.port
+            .as_deref_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "port disconnected"))
+    }
+}
+
+/// macOS lists every device twice, as /dev/cu.X and /dev/tty.X.
+fn same_side(a: &str, b: &str) -> bool {
+    a.starts_with("/dev/tty.") == b.starts_with("/dev/tty.")
+}
+
+/// The product ID may differ: it can change between bootloader and application.
+fn same_serial(a: &UsbPortInfo, b: &UsbPortInfo) -> bool {
+    a.serial_number.as_deref().is_some_and(|serial| {
+        // Windows devices without a serial number get one digit of their instance ID here.
+        serial.len() > 1
+            && b.serial_number.as_deref() == Some(serial)
+            && a.vid == b.vid
+            && a.interface == b.interface
+    })
+}
+
+/// Finds the device by serial number, then by VID:PID and USB location.
+fn pick_port(
+    original: &str,
+    usb: &UsbPortInfo,
+    location: Option<&str>,
+    ports: &[SerialPortInfo],
+    location_of: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let find = |matches: &dyn Fn(&str, &UsbPortInfo) -> bool| {
+        ports.iter().find_map(|info| match &info.port_type {
+            SerialPortType::UsbPort(other)
+                if same_side(&info.port_name, original) && matches(&info.port_name, other) =>
+            {
+                Some(info.port_name.clone())
+            }
+            _ => None,
+        })
+    };
+    find(&|_, other| same_serial(usb, other)).or_else(|| {
+        find(&|name, other| {
+            location.is_some()
+                && (other.vid, other.pid) == (usb.vid, usb.pid)
+                && location_of(name).as_deref() == location
+        })
+    })
+}
+
+/// USB port and interface, e.g. "1-2:1.0".
+#[cfg(target_os = "linux")]
+fn usb_location(port_name: &str) -> Option<String> {
+    let tty = port_name.strip_prefix("/dev/")?;
+    let device = std::fs::canonicalize(format!("/sys/class/tty/{tty}/device")).ok()?;
+    // ttyACM links to the USB interface, ttyUSB to a child of it.
+    device
+        .iter()
+        .rev()
+        .filter_map(|part| part.to_str())
+        .find(|part| part.contains(':'))
+        .map(str::to_owned)
+}
+
+/// Without a serial number, macOS and Windows tie the port name to the USB location,
+/// so the original path covers this.
+#[cfg(not(target_os = "linux"))]
+fn usb_location(_port_name: &str) -> Option<String> {
+    None
 }
 
 impl Transport for SerialTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.port.read(buf) {
+        let result = self.port()?.read(buf);
+        match result {
+            Ok(0) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "port disconnected",
+            )),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -94,9 +199,10 @@ impl Transport for SerialTransport {
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let port = self.port()?;
         let mut rest = data;
         while !rest.is_empty() {
-            match self.port.write(rest) {
+            match port.write(rest) {
                 Ok(n) => rest = &rest[n..],
                 Err(e)
                     if matches!(
@@ -110,12 +216,28 @@ impl Transport for SerialTransport {
     }
 
     fn describe(&self) -> String {
-        self.description.clone()
+        format!("{} {}", self.path, self.settings)
     }
 
-    fn reconnect(&mut self) -> anyhow::Result<()> {
-        self.port = self.builder.clone().open()?;
-        Ok(())
+    fn reconnect(&mut self) -> anyhow::Result<String> {
+        // Ports are opened exclusively: the old handle would block the new one.
+        self.port = None;
+        let path = self
+            .usb
+            .as_ref()
+            .and_then(|usb| {
+                pick_port(
+                    &self.original,
+                    usb,
+                    self.location.as_deref(),
+                    &serialport::available_ports().ok()?,
+                    usb_location,
+                )
+            })
+            .unwrap_or_else(|| self.original.clone());
+        self.port = Some(self.builder.clone().path(&path).open()?);
+        self.path = path.clone();
+        Ok(path)
     }
 
     fn controls(&mut self) -> Option<&mut dyn Controls> {
@@ -264,20 +386,22 @@ fn port_holder(_port: &str) -> Option<(u32, String)> {
 
 impl Controls for SerialTransport {
     fn set_dtr(&mut self, on: bool) -> io::Result<()> {
-        self.port
+        self.port()?
             .write_data_terminal_ready(on)
             .map_err(io::Error::from)
     }
 
     fn set_rts(&mut self, on: bool) -> io::Result<()> {
-        self.port.write_request_to_send(on).map_err(io::Error::from)
+        self.port()?
+            .write_request_to_send(on)
+            .map_err(io::Error::from)
     }
 
     fn set_break(&mut self, on: bool) -> io::Result<()> {
         if on {
-            self.port.set_break().map_err(io::Error::from)
+            self.port()?.set_break().map_err(io::Error::from)
         } else {
-            self.port.clear_break().map_err(io::Error::from)
+            self.port()?.clear_break().map_err(io::Error::from)
         }
     }
 }
@@ -315,6 +439,91 @@ impl From<Parity> for serialport::Parity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn usb(serial: Option<&str>, interface: u8) -> UsbPortInfo {
+        UsbPortInfo {
+            vid: 0x1234,
+            pid: 0x5678,
+            serial_number: serial.map(str::to_owned),
+            manufacturer: None,
+            product: None,
+            interface: Some(interface),
+        }
+    }
+
+    fn pick(device: UsbPortInfo, ports: &[(&str, UsbPortInfo)]) -> Option<String> {
+        let ports: Vec<_> = ports
+            .iter()
+            .map(|(name, usb)| SerialPortInfo {
+                port_name: name.to_string(),
+                port_type: SerialPortType::UsbPort(usb.clone()),
+            })
+            .collect();
+        // Fake locations: each port's is its own name; the device was at "/dev/ttyUSB1".
+        pick_port(
+            "/dev/ttyUSB0",
+            &device,
+            Some("/dev/ttyUSB1"),
+            &ports,
+            |name| Some(name.to_owned()),
+        )
+    }
+
+    #[test]
+    fn finds_device_by_serial_before_location() {
+        let ports = [
+            ("/dev/ttyUSB1", usb(Some("other"), 0)),
+            ("/dev/ttyUSB2", usb(Some("abc"), 0)),
+        ];
+        assert_eq!(
+            pick(usb(Some("abc"), 0), &ports).as_deref(),
+            Some("/dev/ttyUSB2")
+        );
+    }
+
+    #[test]
+    fn finds_the_same_interface_of_a_device() {
+        let ports = [
+            ("/dev/ttyUSB2", usb(Some("abc"), 0)),
+            ("/dev/ttyUSB3", usb(Some("abc"), 1)),
+        ];
+        assert_eq!(
+            pick(usb(Some("abc"), 1), &ports).as_deref(),
+            Some("/dev/ttyUSB3")
+        );
+    }
+
+    #[test]
+    fn finds_device_without_serial_by_location() {
+        let ports = [
+            ("/dev/ttyUSB2", usb(None, 0)),
+            ("/dev/ttyUSB1", usb(None, 0)),
+        ];
+        assert_eq!(pick(usb(None, 0), &ports).as_deref(), Some("/dev/ttyUSB1"));
+    }
+
+    #[test]
+    fn ignores_other_devices() {
+        let mut other = usb(None, 0);
+        other.pid = 1;
+        let ports = [
+            ("/dev/ttyUSB1", other),
+            ("/dev/ttyUSB2", usb(Some("xyz"), 0)),
+        ];
+        assert_eq!(pick(usb(Some("abc"), 0), &ports), None);
+    }
+
+    #[test]
+    fn keeps_to_callout_or_dial_in_names() {
+        let ports = [
+            ("/dev/tty.usbmodem1", usb(Some("abc"), 0)),
+            ("/dev/cu.usbmodem1", usb(Some("abc"), 0)),
+        ];
+        assert_eq!(
+            pick(usb(Some("abc"), 0), &ports).as_deref(),
+            Some("/dev/cu.usbmodem1")
+        );
+    }
 
     #[test]
     fn close_matches_uses_stem() {
