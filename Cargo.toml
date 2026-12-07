@@ -9,7 +9,7 @@ license = "Apache-2.0"
 readme = "README.md"
 keywords = ["serial", "uart", "rtt", "embedded", "terminal"]
 categories = ["command-line-utilities", "embedded", "hardware-support"]
-exclude = [".gitignore", "CONTRIBUTING.md", "DEVELOPMENT_PLAN.md", "TESTING.md"]
+exclude = [".github", ".gitignore", "CONTRIBUTING.md", "DEVELOPMENT_PLAN.md", "TESTING.md"]
 
 [dependencies]
 serialport = "4.3"
