@@ -1,0 +1,5 @@
+# Generated release notes leave out version bumps (label release).
+changelog:
+  exclude:
+    labels:
+      - release
