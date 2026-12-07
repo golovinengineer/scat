@@ -26,15 +26,23 @@ come next: see [Planned](#planned) and the
 
 ## Install
 
-Download a binary for Linux, macOS or Windows from the
-[latest release](https://github.com/golovinengineer/scat/releases/latest),
-or build it with Rust:
-
 ```bash
+# macOS and Linux, with Homebrew
+brew install golovinengineer/tap/scat
+
+# Windows, with Scoop
+scoop bucket add golovinengineer https://github.com/golovinengineer/scoop-bucket
+scoop install scat
+
+# With Rust
 cargo install scat --locked
 ```
 
-To build on Linux, install `pkg-config` and `libudev-dev` (Debian/Ubuntu) or
+On Debian and Ubuntu, use the [APT repository](https://github.com/golovinengineer/apt).
+For a plain binary, see the
+[latest release](https://github.com/golovinengineer/scat/releases/latest).
+
+To build with Rust on Linux, install `pkg-config` and `libudev-dev` (Debian/Ubuntu) or
 `systemd-devel` (Fedora) first. The released Linux binaries need neither.
 
 ## Usage

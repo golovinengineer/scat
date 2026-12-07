@@ -1,0 +1,158 @@
+name: Packages
+
+# Updates golovinengineer/homebrew-tap, scoop-bucket and apt with the files of
+# a GitHub Release. release.yml calls it after each stable release; run it by
+# hand to redo a tag.
+#
+# Secrets: PACKAGES_TOKEN (fine-grained token, contents read/write on those
+# three repositories) and APT_SIGNING_KEY (the APT repository's private key,
+# without a passphrase; Dictator uses the same one).
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, e.g. v0.1.0
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag }}
+  PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+  GIT_AUTHOR_NAME: github-actions[bot]
+  GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+  GIT_COMMITTER_NAME: github-actions[bot]
+  GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+
+jobs:
+  homebrew:
+    name: Homebrew tap
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update Formula/scat.rb
+        run: |
+          version=${TAG#v}
+          gh release download "$TAG" -p '*.sha256' -D sums
+          git clone --depth 1 "https://x-access-token:$PACKAGES_TOKEN@github.com/golovinengineer/homebrew-tap.git" tap
+          cd tap
+          sed -i "s/^  version \".*\"/  version \"$version\"/" Formula/scat.rb
+          for target in {aarch64,x86_64}-{apple-darwin,unknown-linux-musl}; do
+            sha=$(cut -d' ' -f1 "../sums/scat-$version-$target.tar.gz.sha256")
+            # The sha256 line follows the url line.
+            sed -i "/$target/{n;s/sha256 \".*\"/sha256 \"$sha\"/}" Formula/scat.rb
+            grep -q "$sha" Formula/scat.rb
+          done
+          if git diff --quiet; then
+            echo "The formula is already at $version"
+            exit 0
+          fi
+          git commit -am "scat $version"
+          git push
+
+  scoop:
+    name: Scoop bucket
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update bucket/scat.json
+        run: |
+          version=${TAG#v}
+          name=scat-$version-x86_64-pc-windows-msvc
+          gh release download "$TAG" -p "$name.zip.sha256"
+          sha=$(cut -d' ' -f1 "$name.zip.sha256")
+          git clone --depth 1 "https://x-access-token:$PACKAGES_TOKEN@github.com/golovinengineer/scoop-bucket.git" scoop
+          cd scoop
+          jq --indent 4 --arg version "$version" --arg name "$name" --arg sha "$sha" \
+            --arg url "https://github.com/$GH_REPO/releases/download/$TAG/$name.zip" \
+            '.version = $version | .architecture."64bit" = {url: $url, hash: $sha, extract_dir: $name}' \
+            bucket/scat.json > scat.json
+          mv scat.json bucket/scat.json
+          if git diff --quiet; then
+            echo "The manifest is already at $version"
+            exit 0
+          fi
+          git commit -am "scat $version"
+          git push
+
+  # Packs the static Linux binaries as .deb files. Like Dictator's release
+  # workflow, it keeps the last three versions and replaces the main branch by
+  # a single new commit, so the history doesn't keep every .deb ever released.
+  apt:
+    name: APT repository
+    concurrency: apt-repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install apt-ftparchive
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apt-utils
+      - name: Update pool/ and dists/stable/
+        env:
+          SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          version=${TAG#v}
+          gh release download "$TAG" -p '*-linux-musl.tar.gz'
+          git clone --depth 1 "https://x-access-token:$PACKAGES_TOKEN@github.com/golovinengineer/apt.git" apt
+          base=$(git -C apt rev-parse HEAD)
+          pool=pool/main/s/scat
+          if [[ -e "apt/$pool/scat_${version}_arm64.deb" ]]; then
+            echo "The repository already has $version"
+            exit 0
+          fi
+          mkdir -p "apt/$pool"
+          for arch in amd64 arm64; do
+            case $arch in amd64) cpu=x86_64 ;; arm64) cpu=aarch64 ;; esac
+            name=scat-$version-$cpu-unknown-linux-musl
+            tar -xzf "$name.tar.gz"
+            mkdir -p "$arch/DEBIAN"
+            install -Dm755 "$name/scat" "$arch/usr/bin/scat"
+            install -Dm644 "$name/LICENSE" "$arch/usr/share/doc/scat/copyright"
+            cat > "$arch/DEBIAN/control" <<END
+          Package: scat
+          Version: $version
+          Architecture: $arch
+          Maintainer: Sergey Golovin <golovinengineer@icloud.com>
+          Installed-Size: $(du -sk "$arch/usr" | cut -f1)
+          Section: comm
+          Priority: optional
+          Homepage: https://github.com/golovinengineer/scat
+          Description: Serial terminal for embedded developers
+          END
+            dpkg-deb --build --root-owner-group "$arch" "apt/$pool/scat_${version}_$arch.deb"
+          done
+          cd apt
+          for old in $(printf '%s\n' "$pool"/*.deb | sed -E 's/.*scat_([^_]+)_.*/\1/' | sort -uV | head -n -3); do
+            rm "$pool/scat_${old}_"*.deb
+          done
+          rm -rf dists
+          for arch in amd64 arm64; do
+            mkdir -p "dists/stable/main/binary-$arch"
+            apt-ftparchive --arch "$arch" packages pool > "dists/stable/main/binary-$arch/Packages"
+            gzip -9k "dists/stable/main/binary-$arch/Packages"
+          done
+          # Same Origin as Dictator's workflow: apt update stops when it changes.
+          apt-ftparchive release \
+            -o APT::FTPArchive::Release::Origin=Dictator \
+            -o APT::FTPArchive::Release::Suite=stable \
+            -o APT::FTPArchive::Release::Codename=stable \
+            -o APT::FTPArchive::Release::Components=main \
+            -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+            dists/stable > "$RUNNER_TEMP/Release"
+          mv "$RUNNER_TEMP/Release" dists/stable/Release
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          gpg --batch --import <<< "$SIGNING_KEY"
+          gpg --batch --clearsign -o dists/stable/InRelease dists/stable/Release
+          gpg --batch --detach-sign --armor -o dists/stable/Release.gpg dists/stable/Release
+          git checkout -q --orphan release
+          git add -A
+          git commit -qm "scat $version"
+          # Fails, instead of dropping a version, if Dictator pushed meanwhile.
+          git push --force-with-lease="main:$base" origin release:main

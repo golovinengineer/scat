@@ -1,8 +1,9 @@
 name: Release
 
 # A pushed tag vX.Y.Z on main builds the binaries, publishes them in a GitHub
-# Release and then publishes the crate to crates.io. Run by hand, or by a pull
-# request that changes this file, it only builds: a dry run.
+# Release and then publishes the crate to crates.io and updates the Homebrew,
+# Scoop and APT repositories. Run by hand, or by a pull request that changes
+# this file, it only builds: a dry run.
 
 on:
   push:
@@ -123,8 +124,15 @@ jobs:
           cat > notes.md <<'EOS'
           ## Install
 
-          Download the archive for your system below, unpack it and put `scat` in
-          a folder on your `PATH`:
+          - macOS and Linux, with Homebrew: `brew install golovinengineer/tap/scat`
+          - Windows, with Scoop:
+            `scoop bucket add golovinengineer https://github.com/golovinengineer/scoop-bucket`,
+            then `scoop install scat`
+          - Debian and Ubuntu: from the [APT repository](https://github.com/golovinengineer/apt)
+          - With Rust: `cargo install scat --locked`
+
+          Or download the archive for your system below, unpack it and put `scat`
+          in a folder on your `PATH`:
 
           | System | Archive |
           | --- | --- |
@@ -137,8 +145,6 @@ jobs:
           The binaries are not signed. If macOS blocks `scat`, run
           `xattr -d com.apple.quarantine scat` once. If Windows SmartScreen does,
           click **More info** → **Run anyway**.
-
-          Or build it with Rust: `cargo install scat --locked`
           EOS
           prerelease=()
           if [[ "$TAG" == *-* ]]; then prerelease=(--prerelease); fi
@@ -167,3 +173,13 @@ jobs:
       - run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  # Prereleases stay out of the package repositories.
+  packages:
+    name: Packages
+    needs: github
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    uses: ./.github/workflows/packages.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
