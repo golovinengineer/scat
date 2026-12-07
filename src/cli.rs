@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -66,7 +66,11 @@ pub enum Backspace {
 #[command(name = "scat")]
 #[command(about = "Serial CAT - A cross-platform CLI serial port tool for hardware developers", long_about = None)]
 #[command(version)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct Args {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Serial port device path (e.g., /dev/ttyUSB0, COM3)
     pub port: Option<String>,
 
@@ -86,7 +90,7 @@ pub struct Args {
     #[arg(long, default_value = "none", ignore_case = true)]
     pub parity: Parity,
 
-    /// List available serial ports
+    /// List serial ports (same as `scat list`)
     #[arg(short, long)]
     pub list: bool,
 
@@ -117,6 +121,16 @@ pub struct Args {
     /// Exit after this much time without data from the device (e.g. 500ms, 2s, 1m)
     #[arg(long, value_parser = parse_duration)]
     pub timeout: Option<Duration>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// List serial ports
+    List {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_duration(s: &str) -> Result<Duration, String> {
