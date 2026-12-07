@@ -22,8 +22,8 @@ pub trait Transport: Send {
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
     /// Short description for the status line.
     fn describe(&self) -> String;
-    #[allow(dead_code)] // #14
-    fn reconnect(&mut self) -> anyhow::Result<()>;
+    /// Tries once to find and reopen the device; returns its current path.
+    fn reconnect(&mut self) -> anyhow::Result<String>;
     #[allow(dead_code)] // #17
     fn controls(&mut self) -> Option<&mut dyn Controls> {
         None
@@ -39,9 +39,6 @@ pub trait Controls {
 
 pub enum TransportEvent {
     Data(Vec<u8>),
-    #[allow(dead_code)] // #14
-    Disconnected,
-    #[allow(dead_code)] // #14
-    Reconnected,
-    Error(io::Error),
+    Disconnected(io::Error),
+    Reconnected(String),
 }
