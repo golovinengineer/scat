@@ -61,6 +61,29 @@ fn test_list_ports_flag() {
 }
 
 #[test]
+fn test_list_subcommand() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.arg("list");
+    cmd.assert().success();
+}
+
+#[test]
+fn test_list_subcommand_json() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    let output = cmd.args(["list", "--json"]).output().unwrap();
+    assert!(output.status.success());
+    let ports: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(ports.is_array());
+}
+
+#[test]
+fn test_list_subcommand_rejects_session_args() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.args(["list", "--baud", "9600"]);
+    cmd.assert().failure();
+}
+
+#[test]
 fn test_list_short_flag() {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
     cmd.arg("-l");
@@ -75,7 +98,7 @@ fn test_missing_port_has_helpful_error() {
     cmd.assert()
         .failure()
         .stderr(predicate::str::contains("not found"))
-        .stderr(predicate::str::contains("scat --list"));
+        .stderr(predicate::str::contains("scat list"));
 }
 
 #[test]

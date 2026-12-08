@@ -288,7 +288,7 @@ fn not_found_message(port: &str) -> String {
     if !matches.is_empty() {
         message.push_str(&format!("\nsimilar ports: {}", matches.join(", ")));
     }
-    message.push_str("\nrun 'scat --list' to see available ports");
+    message.push_str("\nrun 'scat list' to see available ports");
     message
 }
 

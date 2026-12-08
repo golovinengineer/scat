@@ -22,18 +22,17 @@ mod session;
 mod term;
 mod transport;
 
-use cli::Args;
+use cli::{Args, Command};
 
-fn main() -> Result<()> {
-    let args = Args::parse();
-
-    if args.list {
-        discover::list_ports()?;
-        return Ok(());
+fn run(args: &Args) -> Result<()> {
+    match args.command {
+        Some(Command::List { json }) => return discover::list(json),
+        None if args.list => return discover::list(false),
+        None => {}
     }
 
     let port = args.port.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("No port specified. Use 'scat --list' to see available ports or provide port as argument.")
+        anyhow::anyhow!("No port specified. Use 'scat list' to see available ports or provide port as argument.")
     })?;
 
     let transport = transport::serial::SerialTransport::open(
@@ -43,7 +42,12 @@ fn main() -> Result<()> {
         args.stop_bits,
         args.parity,
     )?;
-    match session::run(Box::new(transport), &args) {
+    session::run(Box::new(transport), args)
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    match run(&args) {
         // A closed stdout pipe (`scat port | head`) is a normal end.
         Err(e)
             if e.downcast_ref::<std::io::Error>()
