@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
+use inquire::{error::InquireError, Select};
 use serde_json::{json, Value};
 use serialport::{SerialPortInfo, SerialPortType, UsbPortInfo};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 
 /// Available ports without the ones macOS always has and the /dev/tty.* twins of /dev/cu.*.
 pub fn ports() -> Result<Vec<SerialPortInfo>> {
@@ -38,6 +39,79 @@ pub fn ports() -> Result<Vec<SerialPortInfo>> {
         }
     }
     Ok(ports)
+}
+
+fn matches(usb: &UsbPortInfo, text: &str) -> bool {
+    let text = text.to_lowercase();
+    let contains = |name: &Option<String>| {
+        name.as_ref()
+            .is_some_and(|name| name.to_lowercase().contains(&text))
+    };
+    format!("{:04x}:{:04x}", usb.vid, usb.pid) == text
+        || usb
+            .serial_number
+            .as_ref()
+            .is_some_and(|serial| serial.to_lowercase() == text)
+        || contains(&usb.product)
+        || contains(&usb.manufacturer)
+}
+
+fn find_in(ports: Vec<SerialPortInfo>, text: &str) -> Result<String> {
+    let matching: Vec<_> = ports
+        .into_iter()
+        .filter(|port| match &port.port_type {
+            SerialPortType::UsbPort(usb) => matches(usb, text),
+            _ => false,
+        })
+        .collect();
+    match matching.as_slice() {
+        [port] => Ok(port.port_name.clone()),
+        [] => bail!("no device matches '{text}'\nrun 'scat list' to see available ports"),
+        _ => bail!("'{text}' matches more than one port:\n{}", table(&matching)),
+    }
+}
+
+pub fn find(text: &str) -> Result<String> {
+    find_in(ports()?, text)
+}
+
+pub fn pick() -> Result<Option<String>> {
+    if !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
+        bail!(
+            "no port specified\npass a port or --match, or run 'scat list' to see available ports"
+        );
+    }
+
+    let ports = ports()?;
+    match ports.as_slice() {
+        [] => bail!("no serial ports found"),
+        [port] => return Ok(Some(port.port_name.clone())),
+        _ => {}
+    }
+
+    let width = ports
+        .iter()
+        .map(|port| port.port_name.chars().count())
+        .max()
+        .unwrap_or(0);
+    let options: Vec<_> = ports
+        .iter()
+        .map(|port| {
+            let description = match &port.port_type {
+                SerialPortType::UsbPort(usb) => cell(board(usb).or(usb.product.as_deref())),
+                _ => "-".to_owned(),
+            };
+            format!("{:<width$}  {description}", port.port_name)
+        })
+        .collect();
+    match Select::new("Port:", options).raw_prompt() {
+        Ok(answer) => Ok(Some(ports[answer.index].port_name.clone())),
+        Err(InquireError::OperationCanceled | InquireError::OperationInterrupted) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// By name, with COM3 before COM10.
@@ -182,6 +256,46 @@ mod tests {
             product: product.map(str::to_owned),
             interface: None,
         }
+    }
+
+    fn port(name: &str, usb: UsbPortInfo) -> SerialPortInfo {
+        SerialPortInfo {
+            port_name: name.to_owned(),
+            port_type: SerialPortType::UsbPort(usb),
+        }
+    }
+
+    #[test]
+    fn matches_usb_identifiers_and_text() {
+        let mut device = usb(0xabcd, 0x12ef, Some("Alpha Bridge"));
+        device.serial_number = Some("MadeUpSerial-42".to_owned());
+        device.manufacturer = Some("Example Works".to_owned());
+
+        for text in ["abcd:12ef", "ABCD:12EF", "madeupserial-42"] {
+            assert!(matches(&device, text), "did not match {text}");
+        }
+        assert!(!matches(&device, "Serial-42"));
+        for text in ["alpha", "BRIDGE", "example", "WORKS"] {
+            assert!(matches(&device, text), "did not match {text}");
+        }
+    }
+
+    #[test]
+    fn selects_matching_ports() {
+        let device = || port("/dev/made-up-3", usb(0x1234, 0xabcd, Some("Mock Device")));
+        assert!(find_in(Vec::new(), "none")
+            .unwrap_err()
+            .to_string()
+            .starts_with("no device matches 'none'\n"));
+        assert_eq!(find_in(vec![device()], "mock").unwrap(), "/dev/made-up-3");
+
+        let error = find_in(
+            vec![device(), port("/dev/made-up-4", usb(0x1234, 0xabcd, None))],
+            "1234:abcd",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("'1234:abcd' matches more than one port:\nPORT"));
     }
 
     #[test]

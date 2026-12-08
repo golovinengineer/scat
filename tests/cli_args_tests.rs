@@ -14,6 +14,7 @@ fn test_help_flag() {
         .stdout(predicate::str::contains("--data-bits"))
         .stdout(predicate::str::contains("--stop-bits"))
         .stdout(predicate::str::contains("--hex"))
+        .stdout(predicate::str::contains("--match"))
         .stdout(predicate::str::contains("--send-eol"))
         .stdout(predicate::str::contains("--map"))
         .stdout(predicate::str::contains("--echo"))
@@ -106,7 +107,30 @@ fn test_no_port_specified_error() {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
     cmd.assert()
         .failure()
-        .stderr(predicate::str::contains("No port specified").or(predicate::str::contains("port")));
+        .stderr(predicate::str::contains("no port specified"));
+}
+
+#[test]
+fn test_match_conflicts_with_port() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.args(["/dev/made-up", "--match", "1234:5678"]);
+    cmd.assert().code(2);
+}
+
+#[test]
+fn test_match_rejects_empty_text() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.args(["--match", ""]);
+    cmd.assert().code(2);
+}
+
+#[test]
+fn test_match_reports_no_device() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.args(["--match", "scat-device-that-cannot-exist-8e54db"]);
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("no device matches"));
 }
 
 #[test]
