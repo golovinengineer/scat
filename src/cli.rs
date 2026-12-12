@@ -43,6 +43,22 @@ pub enum StopBits {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Flow {
+    None,
+    RtsCts,
+    XonXoff,
+}
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Reset {
+    DtrPulse,
+    RtsPulse,
+    Esp32Reset,
+    Esp32Bootloader,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Eol {
     Cr,
     Lf,
@@ -93,6 +109,26 @@ pub struct Args {
     /// Parity
     #[arg(long, default_value = "none", ignore_case = true)]
     pub parity: Parity,
+
+    /// Flow control
+    #[arg(long, default_value = "none")]
+    pub flow: Flow,
+
+    /// Set DTR when opening the port
+    #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub dtr: Option<bool>,
+
+    /// Set RTS when opening the port
+    #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub rts: Option<bool>,
+
+    /// Reset sequence for Ctrl-T R
+    #[arg(long, default_value = "dtr-pulse")]
+    pub reset: Reset,
+
+    /// Run the --reset sequence once after connecting
+    #[arg(long)]
+    pub reset_on_connect: bool,
 
     /// List serial ports (same as `scat list`)
     #[arg(short, long)]

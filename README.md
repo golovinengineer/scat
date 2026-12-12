@@ -13,6 +13,7 @@ RTT through [probe-rs](https://probe.rs) comes next: see [Planned](#planned) and
 - Port list with USB serial numbers and a guess at the board or chip, also as JSON
 - Interactive port picker and matching by VID:PID, serial, product or manufacturer
 - Hex view, local echo, line-ending and backspace mapping
+- DTR/RTS control, break, flow control and reset sequences (ESP32 auto-reset included)
 - Works in pipes and redirects, with `--timeout` for scripts
 - Clear errors for missing, busy and permission-denied ports
 
@@ -56,6 +57,7 @@ scat /dev/ttyACM0            # connect at 115200 8N1
 scat COM3 --baud 921600      # Windows
 scat /dev/ttyACM0 --hex      # hex dump
 scat /dev/ttyACM0 > log.txt  # capture to a file
+scat /dev/ttyUSB0 --reset esp32-reset --reset-on-connect  # reset an ESP32 on connect
 echo help | scat /dev/ttyACM0 --timeout 2s  # send, print the answer, exit
 scat --help
 ```
@@ -70,6 +72,10 @@ In a session, press `Ctrl-T`, then:
 | `e` | toggle local echo |
 | `h` | toggle hex view |
 | `s` | show RX/TX bytes and uptime |
+| `d` | toggle DTR |
+| `r` | toggle RTS |
+| `b` | send a break |
+| `R` | run the reset sequence |
 | `Ctrl-T` | send a literal Ctrl-T |
 
 ## License

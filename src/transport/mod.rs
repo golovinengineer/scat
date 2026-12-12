@@ -24,13 +24,15 @@ pub trait Transport: Send {
     fn describe(&self) -> String;
     /// Tries once to find and reopen the device; returns its current path.
     fn reconnect(&mut self) -> anyhow::Result<String>;
-    #[allow(dead_code)] // #17
+    /// VID:PID of the USB device behind the transport.
+    fn usb_id(&self) -> Option<(u16, u16)> {
+        None
+    }
     fn controls(&mut self) -> Option<&mut dyn Controls> {
         None
     }
 }
 
-#[allow(dead_code)] // #17
 pub trait Controls {
     fn set_dtr(&mut self, on: bool) -> io::Result<()>;
     fn set_rts(&mut self, on: bool) -> io::Result<()>;
