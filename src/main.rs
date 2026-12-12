@@ -31,12 +31,17 @@ fn run(args: &Args) -> Result<()> {
         None => {}
     }
 
-    let port = args.port.as_deref().ok_or_else(|| {
-        anyhow::anyhow!("No port specified. Use 'scat list' to see available ports or provide port as argument.")
-    })?;
+    let port = match (&args.port, &args.matching) {
+        (Some(port), _) => port.clone(),
+        (None, Some(text)) => discover::find(text)?,
+        (None, None) => match discover::pick()? {
+            Some(port) => port,
+            None => return Ok(()),
+        },
+    };
 
     let transport = transport::serial::SerialTransport::open(
-        port,
+        &port,
         args.baud,
         args.data_bits,
         args.stop_bits,

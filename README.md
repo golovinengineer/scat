@@ -1,7 +1,7 @@
 # scat
 
 A serial terminal for embedded developers, for Linux, macOS and Windows.
-Inspired by [tio](https://github.com/tio/tio): no menus and sensible defaults.
+Inspired by [tio](https://github.com/tio/tio): simple, with sensible defaults.
 
 RTT through [probe-rs](https://probe.rs) comes next: see [Planned](#planned) and the
 [milestones](https://github.com/golovinengineer/scat/milestones).
@@ -11,13 +11,13 @@ RTT through [probe-rs](https://probe.rs) comes next: see [Planned](#planned) and
 - Interactive serial terminal that keeps your scrollback, with a `Ctrl-T` command key
 - Auto-reconnect when a USB device resets, even if its path changes
 - Port list with USB serial numbers and a guess at the board or chip, also as JSON
+- Interactive port picker and matching by VID:PID, serial, product or manufacturer
 - Hex view, local echo, line-ending and backspace mapping
 - Works in pipes and redirects, with `--timeout` for scripts
 - Clear errors for missing, busy and permission-denied ports
 
 ## Planned
 
-- Port picker
 - Timestamps, log-level colouring, session logging
 - RTT via probe-rs (on by default, `--no-default-features` builds serial only)
 - defmt decoding over RTT and serial
@@ -48,6 +48,8 @@ To build with Rust on Linux, install `pkg-config` and `libudev-dev` (Debian/Ubun
 ## Usage
 
 ```bash
+scat                         # pick a port
+scat --match 303a:1001       # match a VID:PID, serial, product or manufacturer
 scat list                    # list serial ports
 scat list --json             # list serial ports as JSON
 scat /dev/ttyACM0            # connect at 115200 8N1

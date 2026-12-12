@@ -71,8 +71,12 @@ pub struct Args {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// Serial port device path (e.g., /dev/ttyUSB0, COM3)
+    /// Serial port device path (e.g., /dev/ttyUSB0, COM3); omit to open the port picker
     pub port: Option<String>,
+
+    /// Connect to the device with this VID:PID, serial number, or text in its product or manufacturer name
+    #[arg(long = "match", value_name = "TEXT", conflicts_with = "port", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub matching: Option<String>,
 
     /// Baud rate
     #[arg(short, long, default_value = "115200")]
