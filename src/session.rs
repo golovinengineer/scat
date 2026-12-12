@@ -13,12 +13,13 @@
 // limitations under the License.
 
 use anyhow::{anyhow, Result};
+use clap::ValueEnum;
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cli::{Args, Backspace, Eol, Map};
+use crate::cli::{Args, Backspace, Eol, Flow, Map, Reset};
 use crate::pipeline::{self, Decoder};
 use crate::term::{key_to_bytes, RawMode};
 use crate::transport::{Transport, TransportEvent};
@@ -30,10 +31,25 @@ enum Command {
     Hex,
     Echo,
     Stats,
+    Dtr,
+    Rts,
+    Break,
+    Reset,
     SendPrefix,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Out {
+    Data(Vec<u8>),
+    Dtr(bool),
+    Rts(bool),
+    Break(bool),
+    Wait(Duration),
+}
+
 const PREFIX: u8 = 0x14; // Ctrl-T
+const PULSE: Duration = Duration::from_millis(100);
+const BREAK: Duration = Duration::from_millis(250);
 
 const COMMANDS: &[(u8, Command, &str)] = &[
     (b'q', Command::Quit, "quit"),
@@ -42,12 +58,17 @@ const COMMANDS: &[(u8, Command, &str)] = &[
     (b'e', Command::Echo, "toggle local echo"),
     (b'h', Command::Hex, "toggle hex view"),
     (b's', Command::Stats, "show RX/TX bytes and uptime"),
+    (b'd', Command::Dtr, "toggle DTR"),
+    (b'r', Command::Rts, "toggle RTS"),
+    (b'b', Command::Break, "send a break"),
+    (b'R', Command::Reset, "run the reset sequence"),
     (PREFIX, Command::SendPrefix, "send a literal Ctrl-T"),
 ];
 
 enum Event {
     Device(TransportEvent),
     Input(crossterm::event::Event),
+    ControlFailed(io::Error),
     Quit,
 }
 
@@ -73,7 +94,15 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
         let _ = quit_tx.send(Event::Quit);
     })?;
 
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    // Unix asserts both lines on open; Windows clears them unless RTS/CTS drives RTS.
+    let mut dtr = args.dtr.unwrap_or(cfg!(unix));
+    let mut rts = args
+        .rts
+        .unwrap_or(cfg!(unix) || matches!(args.flow, Flow::RtsCts));
+    let (out_tx, out_rx) = mpsc::channel::<Out>();
+    if args.reset_on_connect {
+        send(&out_tx, steps(args.reset, dtr, rts), &mut dtr, &mut rts);
+    }
     let io_tx = tx.clone();
     let no_reconnect = args.no_reconnect;
     thread::spawn(move || {
@@ -81,7 +110,31 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
         loop {
             let result = out_rx
                 .try_iter()
-                .try_for_each(|data| transport.write(&data))
+                .try_for_each(|out| match out {
+                    Out::Data(data) => transport.write(&data),
+                    Out::Wait(duration) => {
+                        thread::sleep(duration);
+                        Ok(())
+                    }
+                    control => {
+                        let result = match transport.controls() {
+                            Some(controls) => match control {
+                                Out::Dtr(on) => controls.set_dtr(on),
+                                Out::Rts(on) => controls.set_rts(on),
+                                Out::Break(on) => controls.set_break(on),
+                                Out::Data(_) | Out::Wait(_) => unreachable!(),
+                            },
+                            None => Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "not supported by this transport",
+                            )),
+                        };
+                        if let Err(error) = result {
+                            let _ = io_tx.send(Event::ControlFailed(error));
+                        }
+                        Ok(())
+                    }
+                })
                 .and_then(|()| transport.read(&mut buf));
             let event = match result {
                 Ok(0) => continue,
@@ -127,7 +180,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
             let mut stdin = io::stdin().lock();
             let mut buf = [0; 4096];
             while let Ok(n @ 1..) = stdin.read(&mut buf) {
-                if input_tx.send(buf[..n].to_vec()).is_err() {
+                if input_tx.send(Out::Data(buf[..n].to_vec())).is_err() {
                     break;
                 }
             }
@@ -192,6 +245,17 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                     &format!("reconnected ({path})"),
                 )?;
             }
+            Event::ControlFailed(error) => {
+                if tty {
+                    notice(
+                        &mut stdout,
+                        &mut line_start,
+                        &format!("control lines: {error}"),
+                    )?;
+                } else {
+                    eprintln!("[scat] control lines: {error}");
+                }
+            }
             Event::Quit => break Ok(()),
             Event::Input(crossterm::event::Event::Key(key)) => {
                 let Some(data) = key_to_bytes(key) else {
@@ -211,7 +275,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                             show(&mut stdout, &mut text, &mut line_start)?;
                             flush_at = Some(Instant::now() + IDLE);
                         }
-                        let _ = out_tx.send(data);
+                        let _ = out_tx.send(Out::Data(data));
                     }
                 } else {
                     prefix = false;
@@ -279,8 +343,50 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                         Command::SendPrefix => {
                             if lost.is_none() {
                                 tx_bytes += 1;
-                                let _ = out_tx.send(data);
+                                let _ = out_tx.send(Out::Data(data));
                             }
+                        }
+                        Command::Dtr => {
+                            let on = !dtr;
+                            send(&out_tx, [Out::Dtr(on)], &mut dtr, &mut rts);
+                            notice(
+                                &mut stdout,
+                                &mut line_start,
+                                if on { "DTR: on" } else { "DTR: off" },
+                            )?;
+                        }
+                        Command::Rts => {
+                            let on = !rts;
+                            send(&out_tx, [Out::Rts(on)], &mut dtr, &mut rts);
+                            notice(
+                                &mut stdout,
+                                &mut line_start,
+                                if on { "RTS: on" } else { "RTS: off" },
+                            )?;
+                        }
+                        Command::Break => {
+                            if lost.is_some() {
+                                continue;
+                            }
+                            send(
+                                &out_tx,
+                                [Out::Break(true), Out::Wait(BREAK), Out::Break(false)],
+                                &mut dtr,
+                                &mut rts,
+                            );
+                            notice(&mut stdout, &mut line_start, "break sent")?;
+                        }
+                        Command::Reset => {
+                            if lost.is_some() {
+                                continue;
+                            }
+                            send(&out_tx, steps(args.reset, dtr, rts), &mut dtr, &mut rts);
+                            let value = args.reset.to_possible_value().unwrap();
+                            notice(
+                                &mut stdout,
+                                &mut line_start,
+                                &format!("reset: {}", value.get_name()),
+                            )?;
                         }
                     }
                 }
@@ -291,6 +397,44 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
     decoder.flush(&mut text);
     show(&mut stdout, &mut text, &mut line_start)?;
     result
+}
+
+fn send(
+    out_tx: &mpsc::Sender<Out>,
+    steps: impl IntoIterator<Item = Out>,
+    dtr: &mut bool,
+    rts: &mut bool,
+) {
+    for out in steps {
+        match &out {
+            Out::Dtr(on) => *dtr = *on,
+            Out::Rts(on) => *rts = *on,
+            _ => {}
+        }
+        let _ = out_tx.send(out);
+    }
+}
+
+fn steps(reset: Reset, dtr: bool, rts: bool) -> Vec<Out> {
+    match reset {
+        Reset::DtrPulse => vec![Out::Dtr(!dtr), Out::Wait(PULSE), Out::Dtr(dtr)],
+        Reset::RtsPulse => vec![Out::Rts(!rts), Out::Wait(PULSE), Out::Rts(rts)],
+        Reset::Esp32Reset => vec![
+            Out::Dtr(false),
+            Out::Rts(true),
+            Out::Wait(PULSE),
+            Out::Rts(false),
+        ],
+        Reset::Esp32Bootloader => vec![
+            Out::Dtr(false),
+            Out::Rts(true),
+            Out::Wait(PULSE),
+            Out::Dtr(true),
+            Out::Rts(false),
+            Out::Wait(Duration::from_millis(50)),
+            Out::Dtr(false),
+        ],
+    }
 }
 
 /// Applies the incoming `--map` rules to device bytes (text view only).
@@ -387,6 +531,30 @@ mod tests {
         assert_eq!(map_incoming(&[Map::Igncr], b"a\r\nb"), b"a\nb");
         assert_eq!(map_incoming(&[Map::Inlcrnl], b"a\nb"), b"a\r\nb");
         assert_eq!(map_incoming(&[Map::Icrnl, Map::Inlcrnl], b"\r"), b"\r\n");
+    }
+
+    #[test]
+    fn reset_pulses_restore_state() {
+        for dtr in [false, true] {
+            let result = steps(Reset::DtrPulse, dtr, false);
+            assert_eq!(result[0], Out::Dtr(!dtr));
+            assert_eq!(result[2], Out::Dtr(dtr));
+        }
+        for rts in [false, true] {
+            let result = steps(Reset::RtsPulse, false, rts);
+            assert_eq!(result[0], Out::Rts(!rts));
+            assert_eq!(result[2], Out::Rts(rts));
+        }
+    }
+
+    #[test]
+    fn esp32_bootloader_ends_with_lines_off() {
+        let result = steps(Reset::Esp32Bootloader, true, true);
+        assert!(result.ends_with(&[
+            Out::Rts(false),
+            Out::Wait(Duration::from_millis(50)),
+            Out::Dtr(false)
+        ]));
     }
 
     #[test]

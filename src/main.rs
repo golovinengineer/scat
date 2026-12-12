@@ -40,13 +40,7 @@ fn run(args: &Args) -> Result<()> {
         },
     };
 
-    let transport = transport::serial::SerialTransport::open(
-        &port,
-        args.baud,
-        args.data_bits,
-        args.stop_bits,
-        args.parity,
-    )?;
+    let transport = transport::serial::SerialTransport::open(&port, args)?;
     session::run(Box::new(transport), args)
 }
 

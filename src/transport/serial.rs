@@ -21,7 +21,7 @@ use std::time::Duration;
 use std::os::unix::fs::MetadataExt;
 
 use super::{Controls, Transport};
-use crate::cli::{DataBits, Parity, StopBits};
+use crate::cli::{Args, DataBits, Flow, Parity, StopBits};
 
 pub struct SerialTransport {
     builder: serialport::SerialPortBuilder,
@@ -31,16 +31,12 @@ pub struct SerialTransport {
     settings: String,
     usb: Option<UsbPortInfo>,
     location: Option<String>,
+    dtr: Option<bool>,
+    rts: Option<bool>,
 }
 
 impl SerialTransport {
-    pub fn open(
-        port_name: &str,
-        baud_rate: u32,
-        data_bits: DataBits,
-        stop_bits: StopBits,
-        parity: Parity,
-    ) -> Result<Self> {
+    pub fn open(port_name: &str, args: &Args) -> Result<Self> {
         #[cfg(target_os = "macos")]
         if let Some(rest) = port_name.strip_prefix("/dev/tty.") {
             eprintln!(
@@ -48,29 +44,30 @@ impl SerialTransport {
             );
         }
 
-        let builder = serialport::new(port_name, baud_rate)
-            .data_bits(data_bits.into())
-            .stop_bits(stop_bits.into())
-            .parity(parity.into())
-            .flow_control(serialport::FlowControl::None)
+        let builder = serialport::new(port_name, args.baud)
+            .data_bits(args.data_bits.into())
+            .stop_bits(args.stop_bits.into())
+            .parity(args.parity.into())
+            .flow_control(args.flow.into())
             .timeout(Duration::from_millis(10));
-        let port = builder
+        let mut port = builder
             .clone()
             .open()
             .map_err(|e| open_error(port_name, e))?;
 
         let _ = port.clear(serialport::ClearBuffer::All);
+        apply_lines(port.as_mut(), args.dtr, args.rts);
 
         let settings = format!(
             "{} {}{}{}",
-            baud_rate,
-            u8::from(serialport::DataBits::from(data_bits)),
-            match parity {
+            args.baud,
+            u8::from(serialport::DataBits::from(args.data_bits)),
+            match args.parity {
                 Parity::None => 'N',
                 Parity::Odd => 'O',
                 Parity::Even => 'E',
             },
-            u8::from(serialport::StopBits::from(stop_bits))
+            u8::from(serialport::StopBits::from(args.stop_bits))
         );
 
         // The path can be a symlink such as /dev/serial/by-id/...
@@ -104,6 +101,8 @@ impl SerialTransport {
             settings,
             usb,
             location,
+            dtr: args.dtr,
+            rts: args.rts,
         })
     }
 
@@ -111,6 +110,16 @@ impl SerialTransport {
         self.port
             .as_deref_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "port disconnected"))
+    }
+}
+
+/// Pseudo-terminals reject line control, so failures are ignored.
+fn apply_lines(port: &mut dyn SerialPort, dtr: Option<bool>, rts: Option<bool>) {
+    if let Some(on) = dtr {
+        let _ = port.write_data_terminal_ready(on);
+    }
+    if let Some(on) = rts {
+        let _ = port.write_request_to_send(on);
     }
 }
 
@@ -235,7 +244,9 @@ impl Transport for SerialTransport {
                 )
             })
             .unwrap_or_else(|| self.original.clone());
-        self.port = Some(self.builder.clone().path(&path).open()?);
+        let mut port = self.builder.clone().path(&path).open()?;
+        apply_lines(port.as_mut(), self.dtr, self.rts);
+        self.port = Some(port);
         self.path = path.clone();
         Ok(path)
     }
@@ -386,15 +397,22 @@ fn port_holder(_port: &str) -> Option<(u32, String)> {
 
 impl Controls for SerialTransport {
     fn set_dtr(&mut self, on: bool) -> io::Result<()> {
+        self.dtr = Some(on);
         self.port()?
             .write_data_terminal_ready(on)
             .map_err(io::Error::from)
     }
 
     fn set_rts(&mut self, on: bool) -> io::Result<()> {
-        self.port()?
-            .write_request_to_send(on)
-            .map_err(io::Error::from)
+        self.rts = Some(on);
+        let dtr = self.dtr.unwrap_or(false);
+        let port = self.port()?;
+        port.write_request_to_send(on)?;
+        // usbser.sys only sends the line state to the device when DTR is written (as in esptool).
+        if cfg!(windows) {
+            port.write_data_terminal_ready(dtr)?;
+        }
+        Ok(())
     }
 
     fn set_break(&mut self, on: bool) -> io::Result<()> {
@@ -432,6 +450,16 @@ impl From<Parity> for serialport::Parity {
             Parity::None => serialport::Parity::None,
             Parity::Odd => serialport::Parity::Odd,
             Parity::Even => serialport::Parity::Even,
+        }
+    }
+}
+
+impl From<Flow> for serialport::FlowControl {
+    fn from(flow: Flow) -> Self {
+        match flow {
+            Flow::None => serialport::FlowControl::None,
+            Flow::RtsCts => serialport::FlowControl::Hardware,
+            Flow::XonXoff => serialport::FlowControl::Software,
         }
     }
 }
@@ -596,6 +624,22 @@ mod tests {
         assert_eq!(
             serialport::StopBits::from(StopBits::Two),
             serialport::StopBits::Two
+        );
+    }
+
+    #[test]
+    fn flow_maps_to_serialport_flow_control() {
+        assert_eq!(
+            serialport::FlowControl::from(Flow::None),
+            serialport::FlowControl::None
+        );
+        assert_eq!(
+            serialport::FlowControl::from(Flow::RtsCts),
+            serialport::FlowControl::Hardware
+        );
+        assert_eq!(
+            serialport::FlowControl::from(Flow::XonXoff),
+            serialport::FlowControl::Software
         );
     }
 }
