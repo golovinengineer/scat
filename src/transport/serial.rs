@@ -251,6 +251,10 @@ impl Transport for SerialTransport {
         Ok(path)
     }
 
+    fn usb_id(&self) -> Option<(u16, u16)> {
+        self.usb.as_ref().map(|usb| (usb.vid, usb.pid))
+    }
+
     fn controls(&mut self) -> Option<&mut dyn Controls> {
         Some(self)
     }

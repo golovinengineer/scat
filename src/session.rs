@@ -50,6 +50,8 @@ enum Out {
 const PREFIX: u8 = 0x14; // Ctrl-T
 const PULSE: Duration = Duration::from_millis(100);
 const BREAK: Duration = Duration::from_millis(250);
+/// Espressif's built-in USB-Serial-JTAG, which maps DTR/RTS to its own reset logic.
+const ESP_USB_JTAG: (u16, u16) = (0x303a, 0x1001);
 
 const COMMANDS: &[(u8, Command, &str)] = &[
     (b'q', Command::Quit, "quit"),
@@ -99,9 +101,15 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
     let mut rts = args
         .rts
         .unwrap_or(cfg!(unix) || matches!(args.flow, Flow::RtsCts));
+    let usb_jtag = transport.usb_id() == Some(ESP_USB_JTAG);
     let (out_tx, out_rx) = mpsc::channel::<Out>();
     if args.reset_on_connect {
-        send(&out_tx, steps(args.reset, dtr, rts), &mut dtr, &mut rts);
+        send(
+            &out_tx,
+            steps(args.reset, dtr, rts, usb_jtag),
+            &mut dtr,
+            &mut rts,
+        );
     }
     let io_tx = tx.clone();
     let no_reconnect = args.no_reconnect;
@@ -380,7 +388,12 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                             if lost.is_some() {
                                 continue;
                             }
-                            send(&out_tx, steps(args.reset, dtr, rts), &mut dtr, &mut rts);
+                            send(
+                                &out_tx,
+                                steps(args.reset, dtr, rts, usb_jtag),
+                                &mut dtr,
+                                &mut rts,
+                            );
                             let value = args.reset.to_possible_value().unwrap();
                             notice(
                                 &mut stdout,
@@ -415,7 +428,7 @@ fn send(
     }
 }
 
-fn steps(reset: Reset, dtr: bool, rts: bool) -> Vec<Out> {
+fn steps(reset: Reset, dtr: bool, rts: bool, usb_jtag: bool) -> Vec<Out> {
     match reset {
         Reset::DtrPulse => vec![Out::Dtr(!dtr), Out::Wait(PULSE), Out::Dtr(dtr)],
         Reset::RtsPulse => vec![Out::Rts(!rts), Out::Wait(PULSE), Out::Rts(rts)],
@@ -423,6 +436,20 @@ fn steps(reset: Reset, dtr: bool, rts: bool) -> Vec<Out> {
             Out::Dtr(false),
             Out::Rts(true),
             Out::Wait(PULSE),
+            Out::Rts(false),
+        ],
+        // esptool's USBJTAGSerialReset.
+        Reset::Esp32Bootloader if usb_jtag => vec![
+            Out::Rts(false),
+            Out::Dtr(false),
+            Out::Wait(PULSE),
+            Out::Dtr(true),
+            Out::Rts(false),
+            Out::Wait(PULSE),
+            Out::Rts(true),
+            Out::Dtr(false),
+            Out::Wait(PULSE),
+            Out::Dtr(false),
             Out::Rts(false),
         ],
         Reset::Esp32Bootloader => vec![
@@ -536,12 +563,12 @@ mod tests {
     #[test]
     fn reset_pulses_restore_state() {
         for dtr in [false, true] {
-            let result = steps(Reset::DtrPulse, dtr, false);
+            let result = steps(Reset::DtrPulse, dtr, false, false);
             assert_eq!(result[0], Out::Dtr(!dtr));
             assert_eq!(result[2], Out::Dtr(dtr));
         }
         for rts in [false, true] {
-            let result = steps(Reset::RtsPulse, false, rts);
+            let result = steps(Reset::RtsPulse, false, rts, false);
             assert_eq!(result[0], Out::Rts(!rts));
             assert_eq!(result[2], Out::Rts(rts));
         }
@@ -549,12 +576,14 @@ mod tests {
 
     #[test]
     fn esp32_bootloader_ends_with_lines_off() {
-        let result = steps(Reset::Esp32Bootloader, true, true);
+        let result = steps(Reset::Esp32Bootloader, true, true, false);
         assert!(result.ends_with(&[
             Out::Rts(false),
             Out::Wait(Duration::from_millis(50)),
             Out::Dtr(false)
         ]));
+        let result = steps(Reset::Esp32Bootloader, true, true, true);
+        assert!(result.ends_with(&[Out::Dtr(false), Out::Rts(false)]));
     }
 
     #[test]
