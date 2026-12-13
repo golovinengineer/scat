@@ -78,6 +78,14 @@ pub enum Backspace {
     Bs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Timestamp {
+    Off,
+    Abs,
+    Rel,
+    Delta,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "scat")]
 #[command(about = "Serial CAT - A cross-platform CLI serial port tool for hardware developers", long_about = None)]
@@ -137,6 +145,10 @@ pub struct Args {
     /// Show incoming data as a hex dump
     #[arg(long)]
     pub hex: bool,
+
+    /// Prefix each line with a timestamp: abs (wall clock), rel (since connect) or delta (since the previous line)
+    #[arg(long, default_value = "off")]
+    pub timestamp: Timestamp,
 
     /// What Enter sends
     #[arg(long, default_value = "cr")]

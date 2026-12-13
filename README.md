@@ -56,6 +56,7 @@ scat list --json             # list serial ports as JSON
 scat /dev/ttyACM0            # connect at 115200 8N1
 scat COM3 --baud 921600      # Windows
 scat /dev/ttyACM0 --hex      # hex dump
+scat /dev/ttyACM0 --timestamp rel  # prefix lines with seconds since connect
 scat /dev/ttyACM0 > log.txt  # capture to a file
 scat /dev/ttyUSB0 --reset esp32-reset --reset-on-connect  # reset an ESP32 on connect
 echo help | scat /dev/ttyACM0 --timeout 2s  # send, print the answer, exit
@@ -71,6 +72,7 @@ In a session, press `Ctrl-T`, then:
 | `c` | clear the screen |
 | `e` | toggle local echo |
 | `h` | toggle hex view |
+| `t` | cycle timestamps (off, abs, rel, delta) |
 | `s` | show RX/TX bytes and uptime |
 | `d` | toggle DTR |
 | `r` | toggle RTS |
