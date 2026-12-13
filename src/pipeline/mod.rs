@@ -14,6 +14,7 @@
 
 pub mod hex;
 pub mod text;
+pub mod timestamp;
 
 /// Turns device bytes into text for the terminal.
 pub trait Decoder {

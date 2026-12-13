@@ -19,7 +19,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cli::{Args, Backspace, Eol, Flow, Map, Reset};
+use crate::cli::{Args, Backspace, Eol, Flow, Map, Reset, Timestamp};
+use crate::pipeline::timestamp::Timestamps;
 use crate::pipeline::{self, Decoder};
 use crate::term::{key_to_bytes, RawMode};
 use crate::transport::{Transport, TransportEvent};
@@ -29,6 +30,7 @@ enum Command {
     Help,
     Clear,
     Hex,
+    Timestamp,
     Echo,
     Stats,
     Dtr,
@@ -59,6 +61,7 @@ const COMMANDS: &[(u8, Command, &str)] = &[
     (b'c', Command::Clear, "clear the screen"),
     (b'e', Command::Echo, "toggle local echo"),
     (b'h', Command::Hex, "toggle hex view"),
+    (b't', Command::Timestamp, "cycle timestamps"),
     (b's', Command::Stats, "show RX/TX bytes and uptime"),
     (b'd', Command::Dtr, "toggle DTR"),
     (b'r', Command::Rts, "toggle RTS"),
@@ -76,9 +79,12 @@ enum Event {
 
 pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
     const IDLE: Duration = Duration::from_millis(50);
+    let started = Instant::now();
     let mut hex = args.hex;
     let mut echo = args.echo;
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    // Only raw mode turns on ANSI support in the Windows console.
+    let mut stamps = Timestamps::new(args.timestamp, tty, started);
     if tty {
         println!(
             "Connected to {}. Ctrl-T ? for help, Ctrl-T q to quit.",
@@ -195,7 +201,6 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
         });
     }
 
-    let started = Instant::now();
     let mut last_rx = started;
     let mut rx_bytes: u64 = 0;
     let mut tx_bytes: u64 = 0;
@@ -218,7 +223,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                     break lost.map_or(Ok(()), |e| Err(anyhow!("device disconnected: {e}")));
                 }
                 decoder.flush(&mut text);
-                show(&mut stdout, &mut text, &mut line_start)?;
+                show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
                 flush_at = None;
                 continue;
             }
@@ -230,12 +235,12 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                 last_rx = Instant::now();
                 rx_bytes += data.len() as u64;
                 display(decoder.as_mut(), &args.map, hex, &data, &mut text);
-                show(&mut stdout, &mut text, &mut line_start)?;
+                show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
                 flush_at = Some(Instant::now() + IDLE);
             }
             Event::Device(TransportEvent::Disconnected(e)) => {
                 decoder.flush(&mut text);
-                show(&mut stdout, &mut text, &mut line_start)?;
+                show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
                 flush_at = None;
                 if args.no_reconnect {
                     // Not an io::Error: main takes BrokenPipe for a closed stdout.
@@ -280,7 +285,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                         tx_bytes += data.len() as u64;
                         if echo {
                             display(decoder.as_mut(), &args.map, hex, &data, &mut text);
-                            show(&mut stdout, &mut text, &mut line_start)?;
+                            show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
                             flush_at = Some(Instant::now() + IDLE);
                         }
                         let _ = out_tx.send(Out::Data(data));
@@ -314,13 +319,27 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                         }
                         Command::Hex => {
                             decoder.flush(&mut text);
-                            show(&mut stdout, &mut text, &mut line_start)?;
+                            show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
                             hex = !hex;
                             decoder = pipeline::decoder(hex);
                             notice(
                                 &mut stdout,
                                 &mut line_start,
                                 if hex { "hex view: on" } else { "hex view: off" },
+                            )?;
+                        }
+                        Command::Timestamp => {
+                            stamps.mode = match stamps.mode {
+                                Timestamp::Off => Timestamp::Abs,
+                                Timestamp::Abs => Timestamp::Rel,
+                                Timestamp::Rel => Timestamp::Delta,
+                                Timestamp::Delta => Timestamp::Off,
+                            };
+                            let value = stamps.mode.to_possible_value().unwrap();
+                            notice(
+                                &mut stdout,
+                                &mut line_start,
+                                &format!("timestamps: {}", value.get_name()),
                             )?;
                         }
                         Command::Echo => {
@@ -408,7 +427,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
         }
     };
     decoder.flush(&mut text);
-    show(&mut stdout, &mut text, &mut line_start)?;
+    show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
     result
 }
 
@@ -508,11 +527,16 @@ fn display(decoder: &mut dyn Decoder, map: &[Map], hex: bool, data: &[u8], text:
     }
 }
 
-fn show(out: &mut impl Write, text: &mut String, line_start: &mut bool) -> io::Result<()> {
+fn show(
+    out: &mut impl Write,
+    text: &mut String,
+    line_start: &mut bool,
+    stamps: &mut Timestamps,
+) -> io::Result<()> {
+    stamps.write(out, text, *line_start, Instant::now())?;
     if !text.is_empty() {
         *line_start = text.ends_with('\n');
     }
-    out.write_all(text.as_bytes())?;
     text.clear();
     out.flush()
 }
