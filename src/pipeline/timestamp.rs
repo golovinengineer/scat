@@ -1,4 +1,4 @@
-// Copyright 2025 Sergey Golovin
+// Copyright 2026 Sergey Golovin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt::Write;
+use std::io::{self, Write};
 use std::time::Instant;
 
 use crate::cli::Timestamp;
@@ -34,47 +34,39 @@ impl Timestamps {
         }
     }
 
-    /// Copies `text` to `out`, prefixing every line that starts in it.
-    pub fn apply(&mut self, text: &str, line_start: bool, now: Instant, out: &mut String) {
-        if self.mode == Timestamp::Off {
-            out.push_str(text);
-            return;
-        }
-
+    /// Writes `text`, prefixing every line that starts in it.
+    pub fn write(
+        &mut self,
+        out: &mut impl Write,
+        text: &str,
+        line_start: bool,
+        now: Instant,
+    ) -> io::Result<()> {
+        let (dim, undim) = if self.dim {
+            ("\x1b[2m", "\x1b[22m")
+        } else {
+            ("", "")
+        };
+        let secs = |since| now.saturating_duration_since(since).as_secs_f64();
         for (index, line) in text.split_inclusive('\n').enumerate() {
             // After a leading CR, which would move the cursor back over the stamp.
-            let body = line.trim_start_matches('\r');
-            out.push_str(&line[..line.len() - body.len()]);
+            let (cr, body) = line.split_at(line.len() - line.trim_start_matches('\r').len());
+            out.write_all(cr.as_bytes())?;
             if line_start || index > 0 {
-                if self.dim {
-                    out.push_str("\x1b[2m");
-                }
                 match self.mode {
-                    Timestamp::Off => unreachable!(),
+                    Timestamp::Off => {}
                     Timestamp::Abs => {
-                        write!(out, "[{}]", chrono::Local::now().format("%H:%M:%S%.3f")).unwrap()
+                        let time = chrono::Local::now().format("%H:%M:%S%.3f");
+                        write!(out, "{dim}[{time}]{undim} ")?;
                     }
-                    Timestamp::Rel => write!(
-                        out,
-                        "[{:>10.3}]",
-                        now.saturating_duration_since(self.started).as_secs_f64()
-                    )
-                    .unwrap(),
-                    Timestamp::Delta => write!(
-                        out,
-                        "[+{:>9.3}]",
-                        now.saturating_duration_since(self.last).as_secs_f64()
-                    )
-                    .unwrap(),
+                    Timestamp::Rel => write!(out, "{dim}[{:>10.3}]{undim} ", secs(self.started))?,
+                    Timestamp::Delta => write!(out, "{dim}[+{:>9.3}]{undim} ", secs(self.last))?,
                 }
-                if self.dim {
-                    out.push_str("\x1b[22m");
-                }
-                out.push(' ');
                 self.last = now;
             }
-            out.push_str(body);
+            out.write_all(body.as_bytes())?;
         }
+        Ok(())
     }
 }
 
@@ -83,95 +75,47 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn apply(mode: Timestamp, text: &str, line_start: bool, elapsed: Duration) -> String {
-        let started = Instant::now();
-        let mut stamps = Timestamps::new(mode, false, started);
-        let mut out = String::new();
-        stamps.apply(text, line_start, started + elapsed, &mut out);
-        out
+    fn stamp(stamps: &mut Timestamps, text: &str, line_start: bool, after: Duration) -> String {
+        let mut out = Vec::new();
+        let now = stamps.started + after;
+        stamps.write(&mut out, text, line_start, now).unwrap();
+        String::from_utf8(out).unwrap()
     }
 
     #[test]
-    fn off_passes_through() {
-        assert_eq!(
-            apply(Timestamp::Off, "one\ntwo", true, Duration::ZERO),
-            "one\ntwo"
-        );
-    }
-
-    #[test]
-    fn prefixes_only_at_line_start() {
-        assert_eq!(apply(Timestamp::Rel, "text", false, Duration::ZERO), "text");
-        assert_eq!(
-            apply(Timestamp::Rel, "text", true, Duration::ZERO),
-            "[     0.000] text"
-        );
-    }
-
-    #[test]
-    fn does_not_prefix_after_trailing_newline() {
-        assert_eq!(
-            apply(Timestamp::Rel, "text\n", true, Duration::ZERO),
-            "[     0.000] text\n"
-        );
-    }
-
-    #[test]
-    fn prefixes_multiple_lines() {
-        assert_eq!(
-            apply(Timestamp::Rel, "one\ntwo", true, Duration::ZERO),
-            "[     0.000] one\n[     0.000] two"
-        );
-    }
-
-    #[test]
-    fn prefixes_after_leading_carriage_return() {
-        assert_eq!(
-            apply(Timestamp::Rel, "a\n\rb", false, Duration::ZERO),
-            "a\n\r[     0.000] b"
-        );
-        assert_eq!(
-            apply(Timestamp::Rel, "\nb", false, Duration::ZERO),
-            "\n[     0.000] b"
-        );
-    }
-
-    #[test]
-    fn formats_relative_seconds() {
-        assert_eq!(
-            apply(Timestamp::Rel, "text", true, Duration::from_millis(1500)),
-            "[     1.500] text"
-        );
+    fn prefixes_each_line_start() {
+        let mut stamps = Timestamps::new(Timestamp::Rel, false, Instant::now());
+        for (text, line_start, expected) in [
+            ("text", false, "text"),
+            ("text\n", true, "[     1.500] text\n"),
+            ("one\ntwo", true, "[     1.500] one\n[     1.500] two"),
+            ("a\n\rb", false, "a\n\r[     1.500] b"),
+        ] {
+            let after = Duration::from_millis(1500);
+            assert_eq!(stamp(&mut stamps, text, line_start, after), expected);
+        }
+        stamps.mode = Timestamp::Off;
+        assert_eq!(stamp(&mut stamps, "a\nb", true, Duration::ZERO), "a\nb");
     }
 
     #[test]
     fn measures_delta_from_previous_stamp() {
-        let started = Instant::now();
-        let mut stamps = Timestamps::new(Timestamp::Delta, false, started);
-        let mut out = String::new();
-        stamps.apply("one", true, started + Duration::from_millis(1500), &mut out);
-        stamps.apply("two", true, started + Duration::from_millis(2750), &mut out);
-        assert_eq!(out, "[+    1.500] one[+    1.250] two");
+        let mut stamps = Timestamps::new(Timestamp::Delta, true, Instant::now());
+        stamp(&mut stamps, "one", true, Duration::from_millis(1500));
+        assert_eq!(
+            stamp(&mut stamps, "two", true, Duration::from_millis(2750)),
+            "\x1b[2m[+    1.250]\x1b[22m two"
+        );
     }
 
     #[test]
-    fn dims_only_the_stamp() {
-        let started = Instant::now();
-        let mut stamps = Timestamps::new(Timestamp::Rel, true, started);
-        let mut out = String::new();
-        stamps.apply("text", true, started, &mut out);
-        assert_eq!(out, "\x1b[2m[     0.000]\x1b[22m text");
-    }
-
-    #[test]
-    fn formats_absolute_timestamp() {
-        let stamp = apply(Timestamp::Abs, "text", true, Duration::ZERO);
-        assert_eq!(stamp.len(), 15 + "text".len());
-        assert_eq!(stamp.as_bytes()[0], b'[');
-        assert_eq!(stamp.as_bytes()[3], b':');
-        assert_eq!(stamp.as_bytes()[6], b':');
-        assert_eq!(stamp.as_bytes()[9], b'.');
-        assert_eq!(stamp.as_bytes()[13], b']');
-        assert_eq!(stamp.as_bytes()[14], b' ');
+    fn formats_wall_clock() {
+        let mut stamps = Timestamps::new(Timestamp::Abs, false, Instant::now());
+        let out = stamp(&mut stamps, "text", true, Duration::ZERO);
+        let shape: String = out
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(shape, "[00:00:00.000] text");
     }
 }

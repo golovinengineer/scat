@@ -533,13 +533,11 @@ fn show(
     line_start: &mut bool,
     stamps: &mut Timestamps,
 ) -> io::Result<()> {
+    stamps.write(out, text, *line_start, Instant::now())?;
     if !text.is_empty() {
-        let mut stamped = String::new();
-        stamps.apply(text, *line_start, Instant::now(), &mut stamped);
         *line_start = text.ends_with('\n');
-        out.write_all(stamped.as_bytes())?;
-        text.clear();
     }
+    text.clear();
     out.flush()
 }
 
