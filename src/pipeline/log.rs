@@ -36,6 +36,8 @@ pub struct Log {
     tx: Vec<u8>,
     /// The last sent line ended with \r, so a following \n ends nothing.
     cr: bool,
+    /// TX lines waiting for the device's current line, often its echo of them, to end.
+    pending: String,
 }
 
 impl Log {
@@ -48,6 +50,7 @@ impl Log {
             line_start: true,
             tx: Vec::new(),
             cr: false,
+            pending: String::new(),
         })
     }
 
@@ -62,13 +65,21 @@ impl Log {
     /// Text logs only: writes device text without its ANSI escapes.
     pub fn text(&mut self, text: &str, now: Instant) -> io::Result<()> {
         let text = strip(&mut self.escape, text);
-        self.put(text, now)
+        let split = match text.find('\n') {
+            Some(end) if !self.pending.is_empty() => end + 1,
+            _ => text.len(),
+        };
+        self.put(text[..split].into(), now)?;
+        if self.line_start {
+            self.flush_tx(now)?;
+        }
+        self.put(text[split..].into(), now)
     }
 
     /// Text logs only: writes `msg` as a timestamped line of its own.
     pub fn message(&mut self, msg: &str, now: Instant) -> io::Result<()> {
-        let sep = if self.line_start { "" } else { "\n" };
-        self.put(format!("{sep}{msg}\n"), now)
+        self.flush_tx(now)?;
+        self.put(format!("{msg}\n"), now)
     }
 
     /// Logs each complete sent line; \r\n counts as one line end.
@@ -87,18 +98,32 @@ impl Log {
         Ok(())
     }
 
-    /// Logs a leftover partial sent line.
+    /// Logs a leftover partial sent line and any TX lines still waiting.
     pub fn finish(mut self, now: Instant) -> io::Result<()> {
-        if self.tx.is_empty() {
+        if !self.tx.is_empty() {
+            self.tx_line(now)?;
+        }
+        if self.pending.is_empty() {
             return Ok(());
         }
-        self.tx_line(now)
+        self.flush_tx(now)
     }
 
     fn tx_line(&mut self, now: Instant) -> io::Result<()> {
         let line = mem::take(&mut self.tx);
         let line = strip(&mut Escape::None, &String::from_utf8_lossy(&line));
-        self.message(&format!("[TX] {line}"), now)
+        self.pending.push_str(&format!("[TX] {line}\n"));
+        if self.line_start {
+            self.flush_tx(now)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the current line if needed and writes the waiting TX lines.
+    fn flush_tx(&mut self, now: Instant) -> io::Result<()> {
+        let sep = if self.line_start { "" } else { "\n" };
+        let pending = mem::take(&mut self.pending);
+        self.put(format!("{sep}{pending}"), now)
     }
 
     fn put(&mut self, mut text: String, now: Instant) -> io::Result<()> {
@@ -176,6 +201,21 @@ mod tests {
         log.tx(b"\ny", Instant::now()).unwrap();
         log.finish(Instant::now()).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"[TX] AT\nrx\n[TX] x\n[TX] y\n");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn logs_tx_after_the_echoed_line() {
+        let (mut log, path) = open("echo", false);
+        log.text(">: he", Instant::now()).unwrap();
+        log.tx(b"help\r", Instant::now()).unwrap();
+        log.text("lp", Instant::now()).unwrap();
+        log.text("\r\nout\r\n>: ", Instant::now()).unwrap();
+        drop(log);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b">: help\r\n[TX] help\nout\r\n>: "
+        );
         fs::remove_file(path).unwrap();
     }
 
