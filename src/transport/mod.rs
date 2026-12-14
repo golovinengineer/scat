@@ -15,6 +15,7 @@
 pub mod serial;
 
 use std::io;
+use std::time::Instant;
 
 pub trait Transport: Send {
     /// A timeout returns Ok(0).
@@ -40,7 +41,8 @@ pub trait Controls {
 }
 
 pub enum TransportEvent {
-    Data(Vec<u8>),
+    /// Bytes and when they were read.
+    Data(Vec<u8>, Instant),
     Disconnected(io::Error),
     Reconnected(String),
 }

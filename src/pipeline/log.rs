@@ -32,6 +32,8 @@ pub struct Log {
     raw: bool,
     escape: Escape,
     pub lines: Lines,
+    /// Length of the session's text already logged; the terminal's Lines may still hold its end.
+    pub logged: usize,
     line_start: bool,
     tx: Vec<u8>,
     /// The last sent line ended with \r, so a following \n ends nothing.
@@ -47,6 +49,7 @@ impl Log {
             raw,
             escape: Escape::None,
             lines,
+            logged: 0,
             line_start: true,
             tx: Vec::new(),
             cr: false,

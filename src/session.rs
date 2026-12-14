@@ -182,7 +182,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 .and_then(|()| transport.read(&mut buf));
             let event = match result {
                 Ok(0) => continue,
-                Ok(n) => TransportEvent::Data(buf[..n].to_vec()),
+                Ok(n) => TransportEvent::Data(buf[..n].to_vec(), Instant::now()),
                 Err(e) => {
                     let sent = io_tx.send(Event::Device(TransportEvent::Disconnected(e)));
                     if sent.is_err() || no_reconnect {
@@ -236,7 +236,6 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
     let mut tx_bytes: u64 = 0;
     let mut prefix = false;
     let mut line_start = true;
-    let mut logged = 0;
     let mut stdout = io::stdout().lock();
     let mut text = String::new();
     let mut flush_at: Option<Instant> = None;
@@ -260,7 +259,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     &mut line_start,
                     &mut lines,
                     &mut log,
-                    &mut logged,
+                    Instant::now(),
                     true,
                 )?;
                 flush_at = None;
@@ -270,11 +269,11 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         };
 
         match ev {
-            Event::Device(TransportEvent::Data(data)) => {
+            Event::Device(TransportEvent::Data(data, now)) => {
                 if let Some(log) = &mut log {
                     log.rx(&data)?;
                 }
-                last_rx = Instant::now();
+                last_rx = now;
                 rx_bytes += data.len() as u64;
                 display(decoder.as_mut(), &args.map, hex, &data, &mut text);
                 show(
@@ -283,10 +282,10 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     &mut line_start,
                     &mut lines,
                     &mut log,
-                    &mut logged,
+                    now,
                     false,
                 )?;
-                flush_at = Some(Instant::now() + IDLE);
+                flush_at = Some(now + IDLE);
             }
             Event::Device(TransportEvent::Disconnected(e)) => {
                 decoder.flush(&mut text);
@@ -296,7 +295,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     &mut line_start,
                     &mut lines,
                     &mut log,
-                    &mut logged,
+                    Instant::now(),
                     true,
                 )?;
                 flush_at = None;
@@ -368,7 +367,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                 &mut line_start,
                                 &mut lines,
                                 &mut log,
-                                &mut logged,
+                                Instant::now(),
                                 false,
                             )?;
                             flush_at = Some(Instant::now() + IDLE);
@@ -410,7 +409,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                 &mut line_start,
                                 &mut lines,
                                 &mut log,
-                                &mut logged,
+                                Instant::now(),
                                 true,
                             )?;
                             hex = !hex;
@@ -457,7 +456,6 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                 });
                                 match open_log(&path, lines.timestamp) {
                                     Ok(opened) => {
-                                        logged = 0;
                                         log = Some(opened);
                                         notice(
                                             &mut stdout,
@@ -569,7 +567,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         &mut line_start,
         &mut lines,
         &mut log,
-        &mut logged,
+        Instant::now(),
         true,
     )?;
     if let Some(log) = log {
@@ -680,15 +678,16 @@ fn show(
     line_start: &mut bool,
     lines: &mut Lines,
     log: &mut Option<Log>,
-    logged: &mut usize,
+    now: Instant,
     flush: bool,
 ) -> io::Result<()> {
-    let now = Instant::now();
     if let Some(log) = log {
-        log.text(&text[*logged..], now)?;
+        log.text(&text[log.logged..], now)?;
     }
     lines.write(out, text, line_start, now, flush)?;
-    *logged = text.len();
+    if let Some(log) = log {
+        log.logged = text.len();
+    }
     out.flush()
 }
 
