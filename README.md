@@ -65,6 +65,8 @@ echo help | scat /dev/ttyACM0 --timeout 2s  # send, print the answer, exit
 scat --help
 ```
 
+`--status` keeps the bottom row with a scroll region, so output still reaches scrollback. It is off in tmux and screen, which keep history only for full-screen scrolling. Some terminals, such as Rex, push the screen into scrollback when a pane with a status line gets shorter, so shrinking a mostly empty pane can move its content and blank lines there.
+
 In a session, press `Ctrl-T`, then:
 
 | Key | Action |
