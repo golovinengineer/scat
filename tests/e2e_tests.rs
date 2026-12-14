@@ -168,6 +168,19 @@ fn device_output_reaches_stdout() {
 }
 
 #[test]
+fn device_output_reaches_log() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scat-log-test.log");
+    let _ = std::fs::remove_file(&path);
+    output_case(
+        &["--timeout", "2s", "--log", path.to_str().unwrap()],
+        b"a\x1b[31mb\r\n",
+        b"a\x1b[31mb\r\n",
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"ab\r\n");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn maps_incoming_line_endings() {
     output_case(
         &["--timeout", "2s", "--map", "icrnl,inlcrnl"],

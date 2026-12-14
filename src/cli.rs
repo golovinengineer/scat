@@ -14,6 +14,7 @@
 
 use clap::{Parser, Subcommand, ValueEnum};
 use regex_lite::Regex;
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -165,6 +166,19 @@ pub struct Args {
     /// Reverse text matching this regex when colour is on; repeat for more patterns
     #[arg(long, value_name = "REGEX", value_parser = Regex::new)]
     pub highlight: Vec<Regex>,
+
+    /// Append the session to this file as plain text (device ANSI escapes removed)
+    #[arg(long, value_name = "FILE")]
+    pub log: Option<PathBuf>,
+    /// Log the device's bytes unchanged
+    #[arg(long, conflicts_with_all = ["log_timestamp", "log_tx"])]
+    pub log_raw: bool,
+    /// Timestamps in the log; default: follow --timestamp and Ctrl-T t
+    #[arg(long)]
+    pub log_timestamp: Option<Timestamp>,
+    /// Also log what is sent, as lines starting with [TX]
+    #[arg(long)]
+    pub log_tx: bool,
 
     /// What Enter sends
     #[arg(long, default_value = "cr")]
