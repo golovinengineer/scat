@@ -16,6 +16,9 @@ use std::fmt::Write;
 
 use super::Decoder;
 
+/// Column of the `|` before the ASCII part: offset, 16 cells, the gap after the 8th, a space.
+const BAR: usize = 10 + 16 * 3 + 1 + 1;
+
 #[derive(Default)]
 pub struct Hex {
     row: Vec<u8>,
@@ -34,19 +37,24 @@ impl Hex {
         }
     }
 
+    fn ascii(&self) -> String {
+        self.row
+            .iter()
+            .map(|&byte| {
+                if (0x20..=0x7e).contains(&byte) {
+                    byte as char
+                } else {
+                    '.'
+                }
+            })
+            .collect()
+    }
+
     fn emit(&mut self, out: &mut String) {
         for index in self.row.len()..16 {
             Self::cell(out, None, index);
         }
-        out.push_str(" |");
-        for &byte in &self.row {
-            out.push(if (0x20..=0x7e).contains(&byte) {
-                byte as char
-            } else {
-                '.'
-            });
-        }
-        out.push_str("|\r\n");
+        write!(out, " |{}|\r\n", self.ascii()).unwrap();
         self.offset += self.row.len() as u64;
         self.row.clear();
     }
@@ -67,6 +75,15 @@ impl Decoder for Hex {
     }
 
     fn flush(&mut self, _out: &mut String) {}
+
+    fn preview(&self, out: &mut String) {
+        let Some(last) = self.row.len().checked_sub(1) else {
+            return;
+        };
+        let gap = BAR - (10 + 3 * (last + 1) + usize::from(last >= 7));
+        // Restoring the cursor, unlike moving it back, survives the right margin clamping the move.
+        write!(out, "\x1b7\x1b[{gap}C|{}|\x1b8", self.ascii()).unwrap();
+    }
 
     fn finish(&mut self, out: &mut String) {
         if !self.row.is_empty() {
@@ -140,6 +157,20 @@ mod tests {
         out.clear();
         decoder.decode(&[0; 16], &mut out);
         assert!(out.starts_with("00000014  "));
+    }
+
+    #[test]
+    fn previews_ascii_at_its_column() {
+        let mut decoder = Hex::default();
+        let mut out = String::new();
+        decoder.preview(&mut out);
+        assert!(out.is_empty());
+        decoder.decode(b"abc", &mut out);
+        let mut preview = String::new();
+        decoder.preview(&mut preview);
+        assert_eq!(preview, "\x1b7\x1b[41C|abc|\x1b8");
+        decoder.finish(&mut out);
+        assert_eq!(out.len() - "abc|\r\n".len() - 1, BAR);
     }
 
     #[test]

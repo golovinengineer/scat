@@ -29,6 +29,8 @@ pub trait Decoder {
     }
     /// Start the partial line again after other output began a new line.
     fn resume(&mut self, _out: &mut String) {}
+    /// Terminal-only extras for the partial line, written after it; may move the cursor.
+    fn preview(&self, _out: &mut String) {}
 }
 
 pub fn decoder(hex: bool) -> Box<dyn Decoder> {

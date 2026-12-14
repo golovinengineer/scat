@@ -342,6 +342,9 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     now,
                     false,
                 )?;
+                if tty {
+                    preview(&mut stdout, decoder.as_ref())?;
+                }
                 flush_at = Some(now + IDLE);
             }
             Event::Device(TransportEvent::Disconnected(e)) => {
@@ -429,6 +432,9 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                 Instant::now(),
                                 false,
                             )?;
+                            if tty {
+                                preview(&mut stdout, decoder.as_ref())?;
+                            }
                             flush_at = Some(Instant::now() + IDLE);
                         }
                         let _ = out_tx.send(Out::Data(data));
@@ -739,6 +745,13 @@ fn resume(decoder: &mut dyn Decoder, text: &mut String, line_start: bool, log: &
     if let Some(log) = log.as_mut().filter(|log| !log.line_start) {
         log.logged = text.len();
     }
+}
+
+fn preview(out: &mut impl Write, decoder: &dyn Decoder) -> io::Result<()> {
+    let mut extra = String::new();
+    decoder.preview(&mut extra);
+    out.write_all(extra.as_bytes())?;
+    out.flush()
 }
 
 fn display(decoder: &mut dyn Decoder, map: &[Map], hex: bool, data: &[u8], text: &mut String) {
