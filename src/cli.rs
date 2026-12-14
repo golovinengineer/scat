@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use clap::{Parser, Subcommand, ValueEnum};
+use regex_lite::Regex;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -86,6 +87,13 @@ pub enum Timestamp {
     Delta,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "scat")]
 #[command(about = "Serial CAT - A cross-platform CLI serial port tool for hardware developers", long_about = None)]
@@ -149,6 +157,14 @@ pub struct Args {
     /// Prefix each line with a timestamp: abs (wall clock), rel (since connect) or delta (since the previous line)
     #[arg(long, default_value = "off")]
     pub timestamp: Timestamp,
+
+    /// Colour log levels and --highlight matches (auto: in a terminal, unless NO_COLOR is set)
+    #[arg(long, default_value = "auto")]
+    pub color: Color,
+
+    /// Reverse text matching this regex when colour is on; repeat for more patterns
+    #[arg(long, value_name = "REGEX", value_parser = Regex::new)]
+    pub highlight: Vec<Regex>,
 
     /// What Enter sends
     #[arg(long, default_value = "cr")]

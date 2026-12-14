@@ -19,8 +19,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cli::{Args, Backspace, Eol, Flow, Map, Reset, Timestamp};
-use crate::pipeline::timestamp::Timestamps;
+use crate::cli::{Args, Backspace, Color, Eol, Flow, Map, Reset, Timestamp};
+use crate::pipeline::lines::Lines;
 use crate::pipeline::{self, Decoder};
 use crate::term::{key_to_bytes, RawMode};
 use crate::transport::{Transport, TransportEvent};
@@ -83,8 +83,13 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
     let mut hex = args.hex;
     let mut echo = args.echo;
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
-    // Only raw mode turns on ANSI support in the Windows console.
-    let mut stamps = Timestamps::new(args.timestamp, tty, started);
+    let color = match args.color {
+        Color::Always => true,
+        Color::Never => false,
+        // Only raw mode turns on ANSI support in the Windows console.
+        Color::Auto => tty && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
+    };
+    let mut lines = Lines::new(args.timestamp, hex, color, args.highlight.clone(), started);
     if tty {
         println!(
             "Connected to {}. Ctrl-T ? for help, Ctrl-T q to quit.",
@@ -223,7 +228,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                     break lost.map_or(Ok(()), |e| Err(anyhow!("device disconnected: {e}")));
                 }
                 decoder.flush(&mut text);
-                show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
+                show(&mut stdout, &mut text, &mut line_start, &mut lines, true)?;
                 flush_at = None;
                 continue;
             }
@@ -235,12 +240,12 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                 last_rx = Instant::now();
                 rx_bytes += data.len() as u64;
                 display(decoder.as_mut(), &args.map, hex, &data, &mut text);
-                show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
+                show(&mut stdout, &mut text, &mut line_start, &mut lines, false)?;
                 flush_at = Some(Instant::now() + IDLE);
             }
             Event::Device(TransportEvent::Disconnected(e)) => {
                 decoder.flush(&mut text);
-                show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
+                show(&mut stdout, &mut text, &mut line_start, &mut lines, true)?;
                 flush_at = None;
                 if args.no_reconnect {
                     // Not an io::Error: main takes BrokenPipe for a closed stdout.
@@ -285,7 +290,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                         tx_bytes += data.len() as u64;
                         if echo {
                             display(decoder.as_mut(), &args.map, hex, &data, &mut text);
-                            show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
+                            show(&mut stdout, &mut text, &mut line_start, &mut lines, false)?;
                             flush_at = Some(Instant::now() + IDLE);
                         }
                         let _ = out_tx.send(Out::Data(data));
@@ -319,8 +324,9 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                         }
                         Command::Hex => {
                             decoder.flush(&mut text);
-                            show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
+                            show(&mut stdout, &mut text, &mut line_start, &mut lines, true)?;
                             hex = !hex;
+                            lines.hex = hex;
                             decoder = pipeline::decoder(hex);
                             notice(
                                 &mut stdout,
@@ -329,13 +335,13 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                             )?;
                         }
                         Command::Timestamp => {
-                            stamps.mode = match stamps.mode {
+                            lines.timestamp = match lines.timestamp {
                                 Timestamp::Off => Timestamp::Abs,
                                 Timestamp::Abs => Timestamp::Rel,
                                 Timestamp::Rel => Timestamp::Delta,
                                 Timestamp::Delta => Timestamp::Off,
                             };
-                            let value = stamps.mode.to_possible_value().unwrap();
+                            let value = lines.timestamp.to_possible_value().unwrap();
                             notice(
                                 &mut stdout,
                                 &mut line_start,
@@ -427,7 +433,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
         }
     };
     decoder.flush(&mut text);
-    show(&mut stdout, &mut text, &mut line_start, &mut stamps)?;
+    show(&mut stdout, &mut text, &mut line_start, &mut lines, true)?;
     result
 }
 
@@ -531,13 +537,10 @@ fn show(
     out: &mut impl Write,
     text: &mut String,
     line_start: &mut bool,
-    stamps: &mut Timestamps,
+    lines: &mut Lines,
+    flush: bool,
 ) -> io::Result<()> {
-    stamps.write(out, text, *line_start, Instant::now())?;
-    if !text.is_empty() {
-        *line_start = text.ends_with('\n');
-    }
-    text.clear();
+    lines.write(out, text, line_start, Instant::now(), flush)?;
     out.flush()
 }
 
