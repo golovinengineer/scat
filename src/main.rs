@@ -41,7 +41,7 @@ fn run(args: &Args) -> Result<()> {
     };
 
     let transport = transport::serial::SerialTransport::open(&port, args)?;
-    session::run(Box::new(transport), args)
+    session::run(Box::new(transport), &port, args)
 }
 
 fn main() -> Result<()> {

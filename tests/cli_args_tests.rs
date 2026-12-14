@@ -23,6 +23,13 @@ fn test_help_flag() {
 }
 
 #[test]
+fn test_log_raw_conflicts_with_log_tx() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.args(["--log-raw", "--log-tx"]);
+    cmd.assert().failure().code(2);
+}
+
+#[test]
 fn test_invalid_timeout_value() {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
     cmd.args(["--timeout", "bogus"]);

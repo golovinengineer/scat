@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::ValueEnum;
 use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cli::{Args, Backspace, Color, Eol, Flow, Map, Reset, Timestamp};
 use crate::pipeline::lines::Lines;
+use crate::pipeline::log::Log;
 use crate::pipeline::{self, Decoder};
 use crate::term::{key_to_bytes, RawMode};
 use crate::transport::{Transport, TransportEvent};
@@ -31,6 +33,7 @@ enum Command {
     Clear,
     Hex,
     Timestamp,
+    Log,
     Echo,
     Stats,
     Dtr,
@@ -62,6 +65,7 @@ const COMMANDS: &[(u8, Command, &str)] = &[
     (b'e', Command::Echo, "toggle local echo"),
     (b'h', Command::Hex, "toggle hex view"),
     (b't', Command::Timestamp, "cycle timestamps"),
+    (b'l', Command::Log, "toggle logging"),
     (b's', Command::Stats, "show RX/TX bytes and uptime"),
     (b'd', Command::Dtr, "toggle DTR"),
     (b'r', Command::Rts, "toggle RTS"),
@@ -73,11 +77,12 @@ const COMMANDS: &[(u8, Command, &str)] = &[
 enum Event {
     Device(TransportEvent),
     Input(crossterm::event::Event),
+    Stdin(Vec<u8>),
     ControlFailed(io::Error),
     Quit,
 }
 
-pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
+pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result<()> {
     const IDLE: Duration = Duration::from_millis(50);
     let started = Instant::now();
     let mut hex = args.hex;
@@ -90,6 +95,26 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
         Color::Auto => tty && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
     };
     let mut lines = Lines::new(args.timestamp, hex, color, args.highlight.clone(), started);
+    let open_log = |path: &Path, timestamp: Timestamp| {
+        Log::open(
+            path,
+            args.log_raw,
+            Lines::new(
+                args.log_timestamp.unwrap_or(timestamp),
+                false,
+                false,
+                Vec::new(),
+                started,
+            ),
+        )
+    };
+    let mut log = args
+        .log
+        .as_deref()
+        .map(|path| {
+            open_log(path, lines.timestamp).with_context(|| format!("--log {}", path.display()))
+        })
+        .transpose()?;
     if tty {
         println!(
             "Connected to {}. Ctrl-T ? for help, Ctrl-T q to quit.",
@@ -194,12 +219,12 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
         });
     } else if !io::stdin().is_terminal() {
         // A terminal stdin stays unread so `scat port > log &` isn't stopped by SIGTTIN.
-        let input_tx = out_tx.clone();
+        let input_tx = tx.clone();
         thread::spawn(move || {
             let mut stdin = io::stdin().lock();
             let mut buf = [0; 4096];
             while let Ok(n @ 1..) = stdin.read(&mut buf) {
-                if input_tx.send(Out::Data(buf[..n].to_vec())).is_err() {
+                if input_tx.send(Event::Stdin(buf[..n].to_vec())).is_err() {
                     break;
                 }
             }
@@ -211,6 +236,7 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
     let mut tx_bytes: u64 = 0;
     let mut prefix = false;
     let mut line_start = true;
+    let mut logged = 0;
     let mut stdout = io::stdout().lock();
     let mut text = String::new();
     let mut flush_at: Option<Instant> = None;
@@ -228,7 +254,15 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                     break lost.map_or(Ok(()), |e| Err(anyhow!("device disconnected: {e}")));
                 }
                 decoder.flush(&mut text);
-                show(&mut stdout, &mut text, &mut line_start, &mut lines, true)?;
+                show(
+                    &mut stdout,
+                    &mut text,
+                    &mut line_start,
+                    &mut lines,
+                    &mut log,
+                    &mut logged,
+                    true,
+                )?;
                 flush_at = None;
                 continue;
             }
@@ -237,31 +271,64 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
 
         match ev {
             Event::Device(TransportEvent::Data(data)) => {
+                if let Some(log) = &mut log {
+                    log.rx(&data)?;
+                }
                 last_rx = Instant::now();
                 rx_bytes += data.len() as u64;
                 display(decoder.as_mut(), &args.map, hex, &data, &mut text);
-                show(&mut stdout, &mut text, &mut line_start, &mut lines, false)?;
+                show(
+                    &mut stdout,
+                    &mut text,
+                    &mut line_start,
+                    &mut lines,
+                    &mut log,
+                    &mut logged,
+                    false,
+                )?;
                 flush_at = Some(Instant::now() + IDLE);
             }
             Event::Device(TransportEvent::Disconnected(e)) => {
                 decoder.flush(&mut text);
-                show(&mut stdout, &mut text, &mut line_start, &mut lines, true)?;
+                show(
+                    &mut stdout,
+                    &mut text,
+                    &mut line_start,
+                    &mut lines,
+                    &mut log,
+                    &mut logged,
+                    true,
+                )?;
                 flush_at = None;
                 if args.no_reconnect {
                     // Not an io::Error: main takes BrokenPipe for a closed stdout.
                     break Err(anyhow!("device disconnected: {e}"));
+                }
+                if let Some(log) = &mut log {
+                    log.message("--- disconnected ---", Instant::now())?;
                 }
                 marker(&mut stdout, tty, &mut line_start, "disconnected")?;
                 lost = Some(e);
             }
             Event::Device(TransportEvent::Reconnected(path)) => {
                 lost = None;
+                if let Some(log) = &mut log {
+                    log.message(&format!("--- reconnected ({path}) ---"), Instant::now())?;
+                }
                 marker(
                     &mut stdout,
                     tty,
                     &mut line_start,
                     &format!("reconnected ({path})"),
                 )?;
+            }
+            Event::Stdin(data) => {
+                if args.log_tx {
+                    if let Some(log) = &mut log {
+                        log.tx(&data, Instant::now())?;
+                    }
+                }
+                let _ = out_tx.send(Out::Data(data));
             }
             Event::ControlFailed(error) => {
                 if tty {
@@ -288,9 +355,22 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                         }
                         let data = map_outgoing(args, data);
                         tx_bytes += data.len() as u64;
+                        if args.log_tx {
+                            if let Some(log) = &mut log {
+                                log.tx(&data, Instant::now())?;
+                            }
+                        }
                         if echo {
                             display(decoder.as_mut(), &args.map, hex, &data, &mut text);
-                            show(&mut stdout, &mut text, &mut line_start, &mut lines, false)?;
+                            show(
+                                &mut stdout,
+                                &mut text,
+                                &mut line_start,
+                                &mut lines,
+                                &mut log,
+                                &mut logged,
+                                false,
+                            )?;
                             flush_at = Some(Instant::now() + IDLE);
                         }
                         let _ = out_tx.send(Out::Data(data));
@@ -324,7 +404,15 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                         }
                         Command::Hex => {
                             decoder.flush(&mut text);
-                            show(&mut stdout, &mut text, &mut line_start, &mut lines, true)?;
+                            show(
+                                &mut stdout,
+                                &mut text,
+                                &mut line_start,
+                                &mut lines,
+                                &mut log,
+                                &mut logged,
+                                true,
+                            )?;
                             hex = !hex;
                             lines.hex = hex;
                             decoder = pipeline::decoder(hex);
@@ -341,12 +429,49 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                                 Timestamp::Rel => Timestamp::Delta,
                                 Timestamp::Delta => Timestamp::Off,
                             };
+                            if args.log_timestamp.is_none() {
+                                if let Some(log) = &mut log {
+                                    log.lines.timestamp = lines.timestamp;
+                                }
+                            }
                             let value = lines.timestamp.to_possible_value().unwrap();
                             notice(
                                 &mut stdout,
                                 &mut line_start,
                                 &format!("timestamps: {}", value.get_name()),
                             )?;
+                        }
+                        Command::Log => {
+                            let now = Instant::now();
+                            if let Some(current) = log.take() {
+                                current.finish(now)?;
+                                notice(&mut stdout, &mut line_start, "logging: off")?;
+                            } else {
+                                let path = args.log.clone().unwrap_or_else(|| {
+                                    let name = port.rsplit(['/', '\\']).next().unwrap_or(port);
+                                    PathBuf::from(format!(
+                                        "scat-{}-{}.log",
+                                        name,
+                                        chrono::Local::now().format("%Y%m%d-%H%M%S")
+                                    ))
+                                });
+                                match open_log(&path, lines.timestamp) {
+                                    Ok(opened) => {
+                                        logged = 0;
+                                        log = Some(opened);
+                                        notice(
+                                            &mut stdout,
+                                            &mut line_start,
+                                            &format!("logging to {}", path.display()),
+                                        )?;
+                                    }
+                                    Err(error) => notice(
+                                        &mut stdout,
+                                        &mut line_start,
+                                        &format!("log {}: {error}", path.display()),
+                                    )?,
+                                }
+                            }
                         }
                         Command::Echo => {
                             echo = !echo;
@@ -376,6 +501,11 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
                         Command::SendPrefix => {
                             if lost.is_none() {
                                 tx_bytes += 1;
+                                if args.log_tx {
+                                    if let Some(log) = &mut log {
+                                        log.tx(&data, Instant::now())?;
+                                    }
+                                }
                                 let _ = out_tx.send(Out::Data(data));
                             }
                         }
@@ -433,7 +563,18 @@ pub fn run(mut transport: Box<dyn Transport>, args: &Args) -> Result<()> {
         }
     };
     decoder.flush(&mut text);
-    show(&mut stdout, &mut text, &mut line_start, &mut lines, true)?;
+    show(
+        &mut stdout,
+        &mut text,
+        &mut line_start,
+        &mut lines,
+        &mut log,
+        &mut logged,
+        true,
+    )?;
+    if let Some(log) = log {
+        log.finish(Instant::now())?;
+    }
     result
 }
 
@@ -538,9 +679,16 @@ fn show(
     text: &mut String,
     line_start: &mut bool,
     lines: &mut Lines,
+    log: &mut Option<Log>,
+    logged: &mut usize,
     flush: bool,
 ) -> io::Result<()> {
-    lines.write(out, text, line_start, Instant::now(), flush)?;
+    let now = Instant::now();
+    if let Some(log) = log {
+        log.text(&text[*logged..], now)?;
+    }
+    lines.write(out, text, line_start, now, flush)?;
+    *logged = text.len();
     out.flush()
 }
 

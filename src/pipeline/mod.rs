@@ -15,6 +15,7 @@
 pub mod hex;
 pub mod highlight;
 pub mod lines;
+pub mod log;
 pub mod text;
 
 /// Turns device bytes into text for the terminal.
