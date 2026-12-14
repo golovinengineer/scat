@@ -12,7 +12,11 @@ RTT through [probe-rs](https://probe.rs) comes next: see [Planned](#planned) and
 - Auto-reconnect when a USB device resets, even if its path changes
 - Port list with USB serial numbers and a guess at the board or chip, also as JSON
 - Interactive port picker and matching by VID:PID, serial, product or manufacturer
-- Hex view, local echo, line-ending and backspace mapping
+- Line timestamps (wall clock, since connect, or since the previous line)
+- Log levels coloured (Zephyr, ESP-IDF, `log`-style), plus `--highlight` for your own patterns
+- Session logging to a file as plain text or raw bytes, optionally with what you sent
+- Optional status line with port, connection state, RX/TX and modes
+- Hex view that fills rows as bytes arrive, local echo, line-ending and backspace mapping
 - DTR/RTS control, break, flow control and reset sequences (ESP32 auto-reset included)
 - Works in pipes and redirects, with `--timeout` for scripts
 - Clear errors for missing, busy and permission-denied ports
