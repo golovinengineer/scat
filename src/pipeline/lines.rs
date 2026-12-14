@@ -72,7 +72,12 @@ impl Lines {
         for line in text.split_inclusive('\n') {
             let fresh = paint && *line_start;
             let complete = line.ends_with('\n');
-            if fresh && !complete && !flush && now.saturating_duration_since(at) < MAX_HOLD {
+            // A lone CR may still end an empty line, which takes the stamp before the CR.
+            let bare_cr = *line_start && line.trim_start_matches('\r').is_empty();
+            if !complete
+                && !flush
+                && (bare_cr || (fresh && now.saturating_duration_since(at) < MAX_HOLD))
+            {
                 self.held = Some(at);
                 break;
             }
@@ -82,8 +87,14 @@ impl Lines {
             } else {
                 line.into()
             };
-            // After a leading CR, which would move the cursor back over the stamp.
-            let (cr, body) = line.split_at(line.len() - line.trim_start_matches('\r').len());
+            // After a leading CR, which would move the cursor back over the stamp, unless it ends an empty line.
+            let content = line.trim_start_matches('\r');
+            let cr = if content.starts_with('\n') {
+                0
+            } else {
+                line.len() - content.len()
+            };
+            let (cr, body) = line.split_at(cr);
             out.write_all(cr.as_bytes())?;
             if *line_start {
                 let secs = |since| at.saturating_duration_since(since).as_secs_f64();
@@ -139,6 +150,20 @@ mod tests {
         }
         state.0.timestamp = Timestamp::Off;
         assert_eq!(feed(&mut state, "\na\nb", 0, false), "\na\nb");
+    }
+
+    #[test]
+    fn stamps_empty_lines_before_their_cr() {
+        let mut state = state(Timestamp::Rel, false);
+        assert_eq!(
+            feed(&mut state, "a\r\n\r", 1500, false),
+            "[     1.500] a\r\n"
+        );
+        assert_eq!(
+            feed(&mut state, "\n\rb\n\r", 1500, false),
+            "[     1.500] \r\n\r[     1.500] b\n"
+        );
+        assert_eq!(feed(&mut state, "", 1500, true), "\r[     1.500] ");
     }
 
     #[test]
