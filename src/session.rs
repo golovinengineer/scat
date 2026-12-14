@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::cli::{Args, Backspace, Color, Eol, Flow, Map, Reset, Timestamp};
 use crate::pipeline::lines::Lines;
-use crate::pipeline::log::Log;
+use crate::pipeline::log::{strip, Escape, Log};
 use crate::pipeline::{self, Decoder};
 use crate::term::{key_to_bytes, RawMode, StatusLine};
 use crate::transport::{Transport, TransportEvent};
@@ -240,7 +240,12 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
     let mut tx_bytes: u64 = 0;
     let mut prefix = false;
     let mut line_start = true;
-    let mut stdout = io::stdout().lock();
+    let mut stdout = Screen {
+        out: io::stdout().lock(),
+        line: Vec::new(),
+        extra: Vec::new(),
+        tty,
+    };
     let mut status = if tty && args.status {
         let multiplexor = std::env::var_os("TMUX").is_some()
             || std::env::var_os("STY").is_some()
@@ -249,7 +254,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         if multiplexor {
             notice(
                 &mut stdout,
-                &mut line_start,
+                line_start,
                 "status line: off in tmux/screen, where it breaks scrollback",
             )?;
             None
@@ -341,6 +346,9 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     now,
                     false,
                 )?;
+                if tty {
+                    preview(&mut stdout, decoder.as_ref())?;
+                }
                 flush_at = Some(now + IDLE);
             }
             Event::Device(TransportEvent::Disconnected(e)) => {
@@ -362,7 +370,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 if let Some(log) = &mut log {
                     log.message("--- disconnected ---", Instant::now())?;
                 }
-                marker(&mut stdout, tty, &mut line_start, "disconnected")?;
+                marker(&mut stdout, tty, line_start, "disconnected")?;
                 lost = Some(e);
             }
             Event::Device(TransportEvent::Reconnected(path)) => {
@@ -374,7 +382,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 marker(
                     &mut stdout,
                     tty,
-                    &mut line_start,
+                    line_start,
                     &format!("reconnected ({path})"),
                 )?;
             }
@@ -388,11 +396,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             }
             Event::ControlFailed(error) => {
                 if tty {
-                    notice(
-                        &mut stdout,
-                        &mut line_start,
-                        &format!("control lines: {error}"),
-                    )?;
+                    notice(&mut stdout, line_start, &format!("control lines: {error}"))?;
                 } else {
                     eprintln!("[scat] control lines: {error}");
                 }
@@ -427,6 +431,9 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                 Instant::now(),
                                 false,
                             )?;
+                            if tty {
+                                preview(&mut stdout, decoder.as_ref())?;
+                            }
                             flush_at = Some(Instant::now() + IDLE);
                         }
                         let _ = out_tx.send(Out::Data(data));
@@ -448,18 +455,18 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                 };
                                 notice(
                                     &mut stdout,
-                                    &mut line_start,
+                                    line_start,
                                     &format!("Ctrl-T {key_name:<6}  {desc}"),
                                 )?;
                             }
                         }
                         Command::Clear => {
                             stdout.write_all(b"\x1b[2J\x1b[H")?;
+                            stdout.replay()?;
                             stdout.flush()?;
-                            line_start = true;
                         }
                         Command::Hex => {
-                            decoder.flush(&mut text);
+                            decoder.finish(&mut text);
                             show(
                                 &mut stdout,
                                 &mut text,
@@ -474,7 +481,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             decoder = pipeline::decoder(hex);
                             notice(
                                 &mut stdout,
-                                &mut line_start,
+                                line_start,
                                 if hex { "hex view: on" } else { "hex view: off" },
                             )?;
                         }
@@ -493,7 +500,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             let value = lines.timestamp.to_possible_value().unwrap();
                             notice(
                                 &mut stdout,
-                                &mut line_start,
+                                line_start,
                                 &format!("timestamps: {}", value.get_name()),
                             )?;
                         }
@@ -501,7 +508,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             let now = Instant::now();
                             if let Some(current) = log.take() {
                                 current.finish(now)?;
-                                notice(&mut stdout, &mut line_start, "logging: off")?;
+                                notice(&mut stdout, line_start, "logging: off")?;
                             } else {
                                 let path = args.log.clone().unwrap_or_else(|| {
                                     let name = port.rsplit(['/', '\\']).next().unwrap_or(port);
@@ -516,13 +523,13 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                         log = Some(opened);
                                         notice(
                                             &mut stdout,
-                                            &mut line_start,
+                                            line_start,
                                             &format!("logging to {}", path.display()),
                                         )?;
                                     }
                                     Err(error) => notice(
                                         &mut stdout,
-                                        &mut line_start,
+                                        line_start,
                                         &format!("log {}: {error}", path.display()),
                                     )?,
                                 }
@@ -532,7 +539,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             echo = !echo;
                             notice(
                                 &mut stdout,
-                                &mut line_start,
+                                line_start,
                                 if echo {
                                     "local echo: on"
                                 } else {
@@ -544,7 +551,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             let s = started.elapsed().as_secs();
                             notice(
                                 &mut stdout,
-                                &mut line_start,
+                                line_start,
                                 &format!(
                                     "rx {rx_bytes} B, tx {tx_bytes} B, up {}:{:02}:{:02}",
                                     s / 3600,
@@ -569,7 +576,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             send(&out_tx, [Out::Dtr(on)], &mut dtr, &mut rts);
                             notice(
                                 &mut stdout,
-                                &mut line_start,
+                                line_start,
                                 if on { "DTR: on" } else { "DTR: off" },
                             )?;
                         }
@@ -578,7 +585,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             send(&out_tx, [Out::Rts(on)], &mut dtr, &mut rts);
                             notice(
                                 &mut stdout,
-                                &mut line_start,
+                                line_start,
                                 if on { "RTS: on" } else { "RTS: off" },
                             )?;
                         }
@@ -592,7 +599,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                 &mut dtr,
                                 &mut rts,
                             );
-                            notice(&mut stdout, &mut line_start, "break sent")?;
+                            notice(&mut stdout, line_start, "break sent")?;
                         }
                         Command::Reset => {
                             if lost.is_some() {
@@ -607,7 +614,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             let value = args.reset.to_possible_value().unwrap();
                             notice(
                                 &mut stdout,
-                                &mut line_start,
+                                line_start,
                                 &format!("reset: {}", value.get_name()),
                             )?;
                         }
@@ -622,7 +629,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             Event::Input(_) => {}
         }
     };
-    decoder.flush(&mut text);
+    decoder.finish(&mut text);
     show(
         &mut stdout,
         &mut text,
@@ -726,6 +733,40 @@ fn map_outgoing(args: &Args, data: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// Stdout that keeps the unfinished line as printed, so a message can move it below itself.
+struct Screen<'a> {
+    out: io::StdoutLock<'a>,
+    line: Vec<u8>,
+    /// The decoder's latest preview, drawn after `line`.
+    extra: Vec<u8>,
+    tty: bool,
+}
+
+impl Screen<'_> {
+    fn replay(&mut self) -> io::Result<()> {
+        let line = [self.line.as_slice(), &self.extra].concat();
+        self.out.write_all(&line)
+    }
+}
+
+impl Write for Screen<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.out.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+fn preview(out: &mut Screen, decoder: &dyn Decoder) -> io::Result<()> {
+    let mut extra = String::new();
+    decoder.preview(&mut extra);
+    out.write_all(extra.as_bytes())?;
+    out.extra = extra.into_bytes();
+    out.flush()
+}
+
 fn display(decoder: &mut dyn Decoder, map: &[Map], hex: bool, data: &[u8], text: &mut String) {
     if hex || map.is_empty() {
         decoder.decode(data, text);
@@ -735,7 +776,7 @@ fn display(decoder: &mut dyn Decoder, map: &[Map], hex: bool, data: &[u8], text:
 }
 
 fn show(
-    out: &mut impl Write,
+    out: &mut Screen,
     text: &mut String,
     line_start: &mut bool,
     lines: &mut Lines,
@@ -746,18 +787,33 @@ fn show(
     if let Some(log) = log {
         log.text(&text[log.logged..], now)?;
     }
-    lines.write(out, text, line_start, now, flush)?;
+    let mut shown = Vec::new();
+    lines.write(&mut shown, text, line_start, now, flush)?;
     if let Some(log) = log {
         log.logged = text.len();
     }
+    // Only a terminal replays the line; a CR restarts what it shows.
+    match shown
+        .iter()
+        .rposition(|&byte| byte == b'\n' || byte == b'\r')
+    {
+        _ if !out.tty => {}
+        Some(end) if shown[end] == b'\n' => {
+            out.line = shown[end + 1..].to_vec();
+            out.extra.clear();
+        }
+        Some(end) => out.line = shown[end..].to_vec(),
+        None => out.line.extend_from_slice(&shown),
+    }
+    out.write_all(&shown)?;
     out.flush()
 }
 
-fn notice(out: &mut impl Write, line_start: &mut bool, msg: &str) -> io::Result<()> {
+fn notice(out: &mut Screen, line_start: bool, msg: &str) -> io::Result<()> {
     message(out, line_start, &format!("[scat] {msg}"))
 }
 
-fn marker(out: &mut impl Write, tty: bool, line_start: &mut bool, msg: &str) -> io::Result<()> {
+fn marker(out: &mut Screen, tty: bool, line_start: bool, msg: &str) -> io::Result<()> {
     if tty {
         message(out, line_start, &format!("--- {msg} ---"))
     } else {
@@ -765,14 +821,31 @@ fn marker(out: &mut impl Write, tty: bool, line_start: &mut bool, msg: &str) -> 
     }
 }
 
-fn message(out: &mut impl Write, line_start: &mut bool, msg: &str) -> io::Result<()> {
-    if !*line_start {
-        out.write_all(b"\r\n")?;
+/// Prints `msg` on lines of its own, moving the unfinished line below it.
+fn message(out: &mut Screen, line_start: bool, msg: &str) -> io::Result<()> {
+    if !line_start {
+        let cols = crossterm::terminal::size().map_or(usize::MAX, |(cols, _)| cols.max(1).into());
+        let line = String::from_utf8_lossy(&out.line);
+        // Overestimating would erase earlier output; underestimating leaves a remnant.
+        let (mut col, mut width) = (0usize, 0);
+        for c in strip(&mut Escape::None, &line).chars() {
+            match c {
+                '\r' => col = 0,
+                '\x08' => col = col.saturating_sub(1),
+                c if !c.is_control() => {
+                    col += 1;
+                    width = width.max(col);
+                }
+                _ => {}
+            }
+        }
+        // The cursor ends the text; a preview may wrap below it.
+        let up = width.saturating_sub(1) / cols;
+        write!(out, "{}\r\x1b[J", "\x1b[A".repeat(up))?;
     }
     write!(out, "\r{msg}\r\n")?;
-    out.flush()?;
-    *line_start = true;
-    Ok(())
+    out.replay()?;
+    out.flush()
 }
 
 #[cfg(test)]
