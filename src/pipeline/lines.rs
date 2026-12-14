@@ -61,6 +61,7 @@ impl Lines {
         now: Instant,
         flush: bool,
     ) -> io::Result<()> {
+        let clock = (chrono::Local::now(), Instant::now());
         let (dim, undim) = if self.color {
             ("\x1b[2m", "\x1b[22m")
         } else {
@@ -101,7 +102,7 @@ impl Lines {
                 match self.timestamp {
                     Timestamp::Off => {}
                     Timestamp::Abs => {
-                        let time = chrono::Local::now() - now.saturating_duration_since(at);
+                        let time = clock.0 - clock.1.saturating_duration_since(at);
                         write!(out, "{dim}[{}]{undim} ", time.format("%H:%M:%S%.3f"))?;
                     }
                     Timestamp::Rel => write!(out, "{dim}[{:>10.3}]{undim} ", secs(self.started))?,
@@ -185,6 +186,32 @@ mod tests {
             .map(|c| if c.is_ascii_digit() { '0' } else { c })
             .collect();
         assert_eq!(shape, "[00:00:00.000] text");
+    }
+
+    #[test]
+    fn absolute_stamps_do_not_advance_during_output() {
+        struct Slow(Vec<u8>);
+
+        impl Write for Slow {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(10));
+                self.0.write(buf)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (mut lines, mut text, mut line_start) = state(Timestamp::Abs, false);
+        text.push_str("a\nb\nc\n");
+        let mut out = Slow(Vec::new());
+        lines
+            .write(&mut out, &mut text, &mut line_start, Instant::now(), false)
+            .unwrap();
+        let out = String::from_utf8(out.0).unwrap();
+        let stamps: Vec<_> = out.lines().map(|line| &line[..14]).collect();
+        assert_eq!(stamps, [stamps[0]; 3]);
     }
 
     #[test]
