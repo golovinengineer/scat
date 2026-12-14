@@ -54,7 +54,7 @@ impl Hex {
         for index in self.row.len()..16 {
             Self::cell(out, None, index);
         }
-        write!(out, " |{}|\r\n", self.ascii()).unwrap();
+        write!(out, " |{:<16}|\r\n", self.ascii()).unwrap();
         self.offset += self.row.len() as u64;
         self.row.clear();
     }
@@ -82,7 +82,7 @@ impl Decoder for Hex {
         };
         let gap = BAR - (10 + 3 * (last + 1) + usize::from(last >= 7));
         // Restoring the cursor, unlike moving it back, survives the right margin clamping the move.
-        write!(out, "\x1b7\x1b[{gap}C|{}|\x1b8", self.ascii()).unwrap();
+        write!(out, "\x1b7\x1b[{gap}C|{:<16}|\x1b8", self.ascii()).unwrap();
     }
 
     fn finish(&mut self, out: &mut String) {
@@ -168,9 +168,9 @@ mod tests {
         decoder.decode(b"abc", &mut out);
         let mut preview = String::new();
         decoder.preview(&mut preview);
-        assert_eq!(preview, "\x1b7\x1b[41C|abc|\x1b8");
+        assert_eq!(preview, "\x1b7\x1b[41C|abc             |\x1b8");
         decoder.finish(&mut out);
-        assert_eq!(out.len() - "abc|\r\n".len() - 1, BAR);
+        assert_eq!(out.len() - "abc             |\r\n".len() - 1, BAR);
     }
 
     #[test]

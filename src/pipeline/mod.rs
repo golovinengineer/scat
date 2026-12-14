@@ -21,9 +21,9 @@ pub mod text;
 /// Turns device bytes into text for the terminal.
 pub trait Decoder {
     fn decode(&mut self, data: &[u8], out: &mut String);
-    /// Emit what is held back; called when the device goes idle or disconnects.
+    /// Emit what is held back; called when the device goes idle.
     fn flush(&mut self, out: &mut String);
-    /// Emit everything and end any partial line; called on exit and when the view changes.
+    /// Emit everything and end any partial line; called on exit, disconnect and view changes.
     fn finish(&mut self, out: &mut String) {
         self.flush(out);
     }

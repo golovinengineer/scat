@@ -348,7 +348,8 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 flush_at = Some(now + IDLE);
             }
             Event::Device(TransportEvent::Disconnected(e)) => {
-                decoder.flush(&mut text);
+                resume(decoder.as_mut(), &mut text, line_start, &mut log);
+                decoder.finish(&mut text);
                 show(
                     &mut stdout,
                     &mut text,
