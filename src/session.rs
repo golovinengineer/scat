@@ -24,7 +24,7 @@ use crate::cli::{Args, Backspace, Color, Eol, Flow, Map, Reset, Timestamp};
 use crate::pipeline::lines::Lines;
 use crate::pipeline::log::Log;
 use crate::pipeline::{self, Decoder};
-use crate::term::{key_to_bytes, RawMode};
+use crate::term::{key_to_bytes, RawMode, StatusLine};
 use crate::transport::{Transport, TransportEvent};
 
 enum Command {
@@ -84,6 +84,7 @@ enum Event {
 
 pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result<()> {
     const IDLE: Duration = Duration::from_millis(50);
+    const STATUS_EVERY: Duration = Duration::from_millis(200);
     let started = Instant::now();
     let mut hex = args.hex;
     let mut echo = args.echo;
@@ -115,13 +116,16 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             open_log(path, lines.timestamp).with_context(|| format!("--log {}", path.display()))
         })
         .transpose()?;
+    let mut device = transport.describe();
+    // describe() leads with the path, which a reconnect may change.
+    let settings = device
+        .strip_prefix(port)
+        .expect("describe() starts with the port")
+        .to_owned();
     if tty {
-        println!(
-            "Connected to {}. Ctrl-T ? for help, Ctrl-T q to quit.",
-            transport.describe()
-        );
+        println!("Connected to {device}. Ctrl-T ? for help, Ctrl-T q to quit.");
     } else {
-        eprintln!("Connected to {}. Ctrl-C to quit.", transport.describe());
+        eprintln!("Connected to {device}. Ctrl-C to quit.");
     }
     let mut decoder = pipeline::decoder(hex);
     let _raw = tty.then(RawMode::enable).transpose()?;
@@ -237,10 +241,60 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
     let mut prefix = false;
     let mut line_start = true;
     let mut stdout = io::stdout().lock();
+    let mut status = if tty && args.status {
+        let multiplexor = std::env::var_os("TMUX").is_some()
+            || std::env::var_os("STY").is_some()
+            || std::env::var("TERM")
+                .is_ok_and(|term| term.starts_with("screen") || term.starts_with("tmux"));
+        if multiplexor {
+            notice(
+                &mut stdout,
+                &mut line_start,
+                "status line: off in tmux/screen, where it breaks scrollback",
+            )?;
+            None
+        } else {
+            let (cols, rows) = crossterm::terminal::size()?;
+            (rows >= 2)
+                .then(|| StatusLine::new(&mut stdout, cols, rows))
+                .transpose()?
+        }
+    } else {
+        None
+    };
+    let mut redraw = true;
+    let mut drawn = Instant::now();
     let mut text = String::new();
     let mut flush_at: Option<Instant> = None;
     let mut lost: Option<io::Error> = None;
     let result = loop {
+        if let Some(status) = &status {
+            if redraw || drawn.elapsed() >= STATUS_EVERY {
+                let state = if lost.is_some() {
+                    "disconnected"
+                } else {
+                    "connected"
+                };
+                let modes: Vec<_> = [
+                    (hex, "HEX"),
+                    (log.is_some(), "LOG"),
+                    (lines.timestamp != Timestamp::Off, "TS"),
+                    (echo, "ECHO"),
+                ]
+                .into_iter()
+                .filter_map(|(on, mode)| on.then_some(mode))
+                .collect();
+                status.draw(
+                    &mut stdout,
+                    &format!(
+                        " {device} | {state} | RX {rx_bytes} TX {tx_bytes} | {}",
+                        modes.join(" ")
+                    ),
+                )?;
+                drawn = Instant::now();
+                redraw = false;
+            }
+        }
         let deadline = args.timeout.map(|t| last_rx + t);
         let wake = flush_at.into_iter().chain(deadline).min();
         let timeout = wake.map_or(Duration::MAX, |t| {
@@ -263,10 +317,12 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     true,
                 )?;
                 flush_at = None;
+                redraw = true;
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break Ok(()),
         };
+        redraw |= !matches!(ev, Event::Device(TransportEvent::Data(..)));
 
         match ev {
             Event::Device(TransportEvent::Data(data, now)) => {
@@ -311,6 +367,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             }
             Event::Device(TransportEvent::Reconnected(path)) => {
                 lost = None;
+                device = format!("{path}{settings}");
                 if let Some(log) = &mut log {
                     log.message(&format!("--- reconnected ({path}) ---"), Instant::now())?;
                 }
@@ -555,6 +612,11 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             )?;
                         }
                     }
+                }
+            }
+            Event::Input(crossterm::event::Event::Resize(cols, rows)) => {
+                if let Some(status) = &mut status {
+                    status.resize(&mut stdout, cols, rows)?;
                 }
             }
             Event::Input(_) => {}

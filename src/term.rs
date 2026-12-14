@@ -13,7 +13,65 @@
 // limitations under the License.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::io;
+use std::io::{self, Write};
+
+/// Keeps the bottom row for the status line by limiting scrolling to the rows above it.
+pub struct StatusLine {
+    cols: u16,
+    rows: u16,
+}
+
+impl StatusLine {
+    pub fn new(out: &mut impl Write, cols: u16, rows: u16) -> io::Result<Self> {
+        let mut status = Self { cols, rows };
+        status.resize(out, cols, rows)?;
+        Ok(status)
+    }
+
+    /// Frees the bottom row and keeps scrolling above it; a cursor left on that row could not scroll.
+    /// Clears below the cursor, where a resize may have left the old status line.
+    pub fn resize(&mut self, out: &mut impl Write, cols: u16, rows: u16) -> io::Result<()> {
+        self.cols = cols;
+        self.rows = rows;
+        if rows < 2 {
+            return Ok(());
+        }
+        // DECSTBM homes the cursor, hence the saves and restores.
+        write!(
+            out,
+            "\x1b7\x1b[r\x1b8\n\x1b[A\x1b7\x1b[B\r\x1b[J\x1b[1;{}r\x1b8",
+            rows - 1
+        )?;
+        out.flush()
+    }
+
+    /// Also sets the region again, which device output may have reset.
+    pub fn draw(&self, out: &mut impl Write, text: &str) -> io::Result<()> {
+        if self.rows < 2 {
+            return Ok(());
+        }
+        let text: String = text
+            .chars()
+            .chain(std::iter::repeat(' '))
+            .take(self.cols.into())
+            .collect();
+        write!(
+            out,
+            "\x1b7\x1b[1;{}r\x1b[{};1H\x1b[2K\x1b[7m{text}\x1b[27m\x1b8",
+            self.rows - 1,
+            self.rows
+        )?;
+        out.flush()
+    }
+}
+
+impl Drop for StatusLine {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = write!(out, "\x1b7\x1b[r\x1b[{};1H\x1b[2K\x1b8", self.rows);
+        let _ = out.flush();
+    }
+}
 
 pub struct RawMode;
 

@@ -155,6 +155,10 @@ pub struct Args {
     #[arg(long)]
     pub hex: bool,
 
+    /// Keep a status line at the bottom of the terminal
+    #[arg(long)]
+    pub status: bool,
+
     /// Prefix each line with a timestamp: abs (wall clock), rel (since connect) or delta (since the previous line)
     #[arg(long, default_value = "off")]
     pub timestamp: Timestamp,

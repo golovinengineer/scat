@@ -55,6 +55,7 @@ scat list --json             # list serial ports as JSON
 scat /dev/ttyACM0            # connect at 115200 8N1
 scat COM3 --baud 921600      # Windows
 scat /dev/ttyACM0 --hex      # hex dump
+scat /dev/ttyACM0 --status   # status line: port, RX/TX, modes
 scat /dev/ttyACM0 --log session.log  # also append the session to a file (plain text)
 scat /dev/ttyACM0 --timestamp rel  # prefix lines with seconds since connect
 scat /dev/ttyACM0 --highlight 'fail|timeout'  # mark matches; log levels are coloured too
@@ -63,6 +64,8 @@ scat /dev/ttyUSB0 --reset esp32-reset --reset-on-connect  # reset an ESP32 on co
 echo help | scat /dev/ttyACM0 --timeout 2s  # send, print the answer, exit
 scat --help
 ```
+
+`--status` keeps the bottom row with a scroll region, so output still reaches scrollback. It is off in tmux and screen, which keep history only for full-screen scrolling. Some terminals, such as Rex, push the screen into scrollback when a pane with a status line gets shorter, so shrinking a mostly empty pane can move its content and blank lines there.
 
 In a session, press `Ctrl-T`, then:
 
