@@ -29,7 +29,7 @@ pub struct Lines {
     highlights: Vec<Regex>,
     started: Instant,
     last: Instant,
-    held: Option<Instant>,
+    pub held: Option<Instant>,
 }
 
 impl Lines {

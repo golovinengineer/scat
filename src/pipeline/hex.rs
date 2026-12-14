@@ -90,15 +90,6 @@ impl Decoder for Hex {
             self.emit(out);
         }
     }
-
-    fn resume(&mut self, out: &mut String) {
-        if !self.row.is_empty() {
-            write!(out, "{:08x}  ", self.offset).unwrap();
-            for (index, &byte) in self.row.iter().enumerate() {
-                Self::cell(out, Some(byte), index);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -171,17 +162,5 @@ mod tests {
         assert_eq!(preview, "\x1b7\x1b[41C|abc             |\x1b8");
         decoder.finish(&mut out);
         assert_eq!(out.len() - "abc             |\r\n".len() - 1, BAR);
-    }
-
-    #[test]
-    fn resumes_partial_row() {
-        let mut decoder = Hex::default();
-        let mut out = String::new();
-        decoder.decode(b"abc", &mut out);
-        out.clear();
-        decoder.resume(&mut out);
-        assert_eq!(out, "00000000  61 62 63 ");
-        decoder.decode(b"d", &mut out);
-        assert_eq!(out, "00000000  61 62 63 64 ");
     }
 }

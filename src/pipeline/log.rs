@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use super::lines::Lines;
 
-enum Escape {
+pub enum Escape {
     None,
     Esc,
     Csi,
@@ -34,12 +34,14 @@ pub struct Log {
     pub lines: Lines,
     /// Length of the session's text already logged; the terminal's Lines may still hold its end.
     pub logged: usize,
-    pub line_start: bool,
+    line_start: bool,
+    /// Device text that Lines holds back, such as a CR that may end an empty line.
+    held: String,
     tx: Vec<u8>,
     /// The last sent line ended with \r, so a following \n ends nothing.
     cr: bool,
-    /// TX lines waiting for the device's current line, often its echo of them, to end.
-    pending: String,
+    /// Stamped lines (markers, TX) waiting for the device's current line, often their echo, to end.
+    pending: Vec<u8>,
 }
 
 impl Log {
@@ -51,9 +53,10 @@ impl Log {
             lines,
             logged: 0,
             line_start: true,
+            held: String::new(),
             tx: Vec::new(),
             cr: false,
-            pending: String::new(),
+            pending: Vec::new(),
         })
     }
 
@@ -72,17 +75,16 @@ impl Log {
             Some(end) if !self.pending.is_empty() => end + 1,
             _ => text.len(),
         };
-        self.put(text[..split].into(), now)?;
+        self.put(&text[..split], now, false)?;
         if self.line_start {
-            self.flush_tx(now)?;
+            self.write_pending()?;
         }
-        self.put(text[split..].into(), now)
+        self.put(&text[split..], now, false)
     }
 
-    /// Text logs only: writes `msg` as a timestamped line of its own.
+    /// Text logs only: logs `msg` as a line stamped now, after the current line.
     pub fn message(&mut self, msg: &str, now: Instant) -> io::Result<()> {
-        self.flush_tx(now)?;
-        self.put(format!("{msg}\n"), now)
+        self.queue(format!("{msg}\n"), now)
     }
 
     /// Logs each complete sent line; \r\n counts as one line end.
@@ -101,47 +103,65 @@ impl Log {
         Ok(())
     }
 
-    /// Logs a leftover partial sent line and any TX lines still waiting.
+    /// Logs held text, a leftover partial sent line and any lines still waiting.
     pub fn finish(mut self, now: Instant) -> io::Result<()> {
+        self.put("", now, true)?;
         if !self.tx.is_empty() {
             self.tx_line(now)?;
         }
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        self.flush_tx(now)
+        self.write_pending()
     }
 
     fn tx_line(&mut self, now: Instant) -> io::Result<()> {
         let line = mem::take(&mut self.tx);
         let line = strip(&mut Escape::None, &String::from_utf8_lossy(&line));
-        self.pending.push_str(&format!("[TX] {line}\n"));
+        self.queue(format!("[TX] {line}\n"), now)
+    }
+
+    /// Stamps `line` now and writes it once the current line has ended.
+    fn queue(&mut self, mut line: String, now: Instant) -> io::Result<()> {
+        if self.raw {
+            return Ok(());
+        }
+        // The time of a CR held at the start of a device line belongs to that line.
+        let held = self.lines.held.take();
+        self.lines
+            .write(&mut self.pending, &mut line, &mut true, now, true)?;
+        self.lines.held = held;
         if self.line_start {
-            self.flush_tx(now)?;
+            self.write_pending()?;
         }
         Ok(())
     }
 
-    /// Ends the current line if needed and writes the waiting TX lines.
-    fn flush_tx(&mut self, now: Instant) -> io::Result<()> {
-        let sep = if self.line_start { "" } else { "\n" };
+    /// Ends the current line if needed and writes the waiting lines.
+    fn write_pending(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        if !self.line_start {
+            self.file.write_all(b"\n")?;
+            self.line_start = true;
+        }
         let pending = mem::take(&mut self.pending);
-        self.put(format!("{sep}{pending}"), now)
+        self.file.write_all(&pending)
     }
 
-    fn put(&mut self, mut text: String, now: Instant) -> io::Result<()> {
+    fn put(&mut self, text: &str, now: Instant, flush: bool) -> io::Result<()> {
         if self.raw {
             return Ok(());
         }
+        let mut text = mem::take(&mut self.held) + text;
         let mut out = Vec::new();
         self.lines
-            .write(&mut out, &mut text, &mut self.line_start, now, false)?;
+            .write(&mut out, &mut text, &mut self.line_start, now, flush)?;
+        self.held = text;
         self.file.write_all(&out)
     }
 }
 
 /// Removes ANSI escapes; `escape` carries a sequence cut at the end of `text` to the next call.
-fn strip(escape: &mut Escape, text: &str) -> String {
+pub fn strip(escape: &mut Escape, text: &str) -> String {
     text.chars()
         .filter(|&c| {
             let (next, keep) = match *escape {
@@ -191,7 +211,7 @@ mod tests {
         log.message("--- m ---", Instant::now()).unwrap();
         log.text("1mb\x1b(B\n", Instant::now()).unwrap();
         drop(log);
-        assert_eq!(fs::read(&path).unwrap(), b"a\n--- m ---\nb\n");
+        assert_eq!(fs::read(&path).unwrap(), b"ab\n--- m ---\n");
         fs::remove_file(path).unwrap();
     }
 
@@ -219,6 +239,35 @@ mod tests {
             fs::read(&path).unwrap(),
             b">: help\r\n[TX] help\nout\r\n>: "
         );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stamps_waiting_lines_with_their_own_time() {
+        let path = std::env::temp_dir().join(format!("scat-log-{}-stamps", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let started = Instant::now();
+        let at = |secs| started + std::time::Duration::from_secs(secs);
+        let lines = Lines::new(Timestamp::Rel, false, false, Vec::new(), started);
+        let mut log = Log::open(&path, false, lines).unwrap();
+        log.text("ab", at(1)).unwrap();
+        log.message("--- m ---", at(2)).unwrap();
+        log.text("c\n", at(3)).unwrap();
+        drop(log);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[     1.000] abc\n[     2.000] --- m ---\n"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn keeps_a_cr_held_across_chunks() {
+        let (mut log, path) = open("cr", false);
+        log.text("a\r\n\r", Instant::now()).unwrap();
+        log.text("\nb\n", Instant::now()).unwrap();
+        drop(log);
+        assert_eq!(fs::read(&path).unwrap(), b"a\r\n\r\nb\n");
         fs::remove_file(path).unwrap();
     }
 
