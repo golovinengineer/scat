@@ -13,8 +13,9 @@
 // limitations under the License.
 
 pub mod hex;
+pub mod highlight;
+pub mod lines;
 pub mod text;
-pub mod timestamp;
 
 /// Turns device bytes into text for the terminal.
 pub trait Decoder {
