@@ -34,7 +34,7 @@ pub struct Log {
     pub lines: Lines,
     /// Length of the session's text already logged; the terminal's Lines may still hold its end.
     pub logged: usize,
-    line_start: bool,
+    pub line_start: bool,
     tx: Vec<u8>,
     /// The last sent line ended with \r, so a following \n ends nothing.
     cr: bool,

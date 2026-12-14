@@ -23,20 +23,22 @@ pub struct Hex {
 }
 
 impl Hex {
-    fn emit(&mut self, out: &mut String) {
-        write!(out, "{:08x}  ", self.offset).unwrap();
-        for index in 0..16 {
-            if let Some(byte) = self.row.get(index) {
-                write!(out, "{byte:02x} ").unwrap();
-            } else {
-                out.push_str("   ");
-            }
-            if index == 7 {
-                out.push(' ');
-            }
+    fn cell(out: &mut String, byte: Option<u8>, index: usize) {
+        if let Some(byte) = byte {
+            write!(out, "{byte:02x} ").unwrap();
+        } else {
+            out.push_str("   ");
         }
-        out.push(' ');
-        out.push('|');
+        if index == 7 {
+            out.push(' ');
+        }
+    }
+
+    fn emit(&mut self, out: &mut String) {
+        for index in self.row.len()..16 {
+            Self::cell(out, None, index);
+        }
+        out.push_str(" |");
         for &byte in &self.row {
             out.push(if (0x20..=0x7e).contains(&byte) {
                 byte as char
@@ -53,6 +55,10 @@ impl Hex {
 impl Decoder for Hex {
     fn decode(&mut self, data: &[u8], out: &mut String) {
         for &byte in data {
+            if self.row.is_empty() {
+                write!(out, "{:08x}  ", self.offset).unwrap();
+            }
+            Self::cell(out, Some(byte), self.row.len());
             self.row.push(byte);
             if self.row.len() == 16 {
                 self.emit(out);
@@ -60,9 +66,20 @@ impl Decoder for Hex {
         }
     }
 
-    fn flush(&mut self, out: &mut String) {
+    fn flush(&mut self, _out: &mut String) {}
+
+    fn finish(&mut self, out: &mut String) {
         if !self.row.is_empty() {
             self.emit(out);
+        }
+    }
+
+    fn resume(&mut self, out: &mut String) {
+        if !self.row.is_empty() {
+            write!(out, "{:08x}  ", self.offset).unwrap();
+            for (index, &byte) in self.row.iter().enumerate() {
+                Self::cell(out, Some(byte), index);
+            }
         }
     }
 }
@@ -83,37 +100,57 @@ mod tests {
     }
 
     #[test]
-    fn holds_and_flushes_partial_row() {
-        let mut decoder = Hex::default();
-        let mut out = String::new();
-        decoder.decode(
-            b"Hello\r\n\x00\x01\x02\x03\x04\x05\x06\x07\x08abcd",
-            &mut out,
-        );
-        assert_eq!(out.len(), 80);
-        let full_row_pipe = out.find('|').unwrap();
-        decoder.flush(&mut out);
-        let partial = &out[80..];
-        assert!(partial.starts_with("00000010"));
-        assert_eq!(partial.find('|'), Some(full_row_pipe));
+    fn decodes_byte_by_byte_like_one_chunk() {
+        let data = b"Hello\r\n\x00\x01\x02\x03\x04\x05\x06\x07\x08abcd";
+        let mut together = Hex::default();
+        let mut together_out = String::new();
+        together.decode(data, &mut together_out);
+
+        let mut separate = Hex::default();
+        let mut separate_out = String::new();
+        for byte in data {
+            separate.decode(&[*byte], &mut separate_out);
+        }
+
+        assert_eq!(separate_out, together_out);
     }
 
     #[test]
-    fn empty_flush_emits_nothing() {
+    fn finish_completes_partial_row() {
         let mut decoder = Hex::default();
         let mut out = String::new();
-        decoder.flush(&mut out);
+        decoder.decode(b"abc", &mut out);
+        decoder.finish(&mut out);
+        let full =
+            "00000000  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|\r\n";
+        assert_eq!(out.find('|'), full.find('|'));
+        assert!(out.ends_with("\r\n"));
+
+        out.clear();
+        decoder.finish(&mut out);
         assert!(out.is_empty());
     }
 
     #[test]
-    fn continues_offset_after_partial_flush() {
+    fn continues_offset_after_finish() {
         let mut decoder = Hex::default();
         let mut out = String::new();
         decoder.decode(&[0; 20], &mut out);
-        decoder.flush(&mut out);
+        decoder.finish(&mut out);
         out.clear();
         decoder.decode(&[0; 16], &mut out);
-        assert!(out.starts_with("00000014  00"));
+        assert!(out.starts_with("00000014  "));
+    }
+
+    #[test]
+    fn resumes_partial_row() {
+        let mut decoder = Hex::default();
+        let mut out = String::new();
+        decoder.decode(b"abc", &mut out);
+        out.clear();
+        decoder.resume(&mut out);
+        assert_eq!(out, "00000000  61 62 63 ");
+        decoder.decode(b"d", &mut out);
+        assert_eq!(out, "00000000  61 62 63 64 ");
     }
 }

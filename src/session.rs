@@ -331,6 +331,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 }
                 last_rx = now;
                 rx_bytes += data.len() as u64;
+                resume(decoder.as_mut(), &mut text, line_start, &mut log);
                 display(decoder.as_mut(), &args.map, hex, &data, &mut text);
                 show(
                     &mut stdout,
@@ -417,6 +418,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             }
                         }
                         if echo {
+                            resume(decoder.as_mut(), &mut text, line_start, &mut log);
                             display(decoder.as_mut(), &args.map, hex, &data, &mut text);
                             show(
                                 &mut stdout,
@@ -459,7 +461,8 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             line_start = true;
                         }
                         Command::Hex => {
-                            decoder.flush(&mut text);
+                            resume(decoder.as_mut(), &mut text, line_start, &mut log);
+                            decoder.finish(&mut text);
                             show(
                                 &mut stdout,
                                 &mut text,
@@ -622,7 +625,8 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             Event::Input(_) => {}
         }
     };
-    decoder.flush(&mut text);
+    resume(decoder.as_mut(), &mut text, line_start, &mut log);
+    decoder.finish(&mut text);
     show(
         &mut stdout,
         &mut text,
@@ -723,6 +727,17 @@ fn map_outgoing(args: &Args, data: Vec<u8>) -> Vec<u8> {
         vec![0x08]
     } else {
         data
+    }
+}
+
+/// Restarts a partial line that a message broke on the terminal; the log line, unless also broken, goes on.
+fn resume(decoder: &mut dyn Decoder, text: &mut String, line_start: bool, log: &mut Option<Log>) {
+    if !line_start {
+        return;
+    }
+    decoder.resume(text);
+    if let Some(log) = log.as_mut().filter(|log| !log.line_start) {
+        log.logged = text.len();
     }
 }
 
