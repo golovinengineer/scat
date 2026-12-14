@@ -55,6 +55,7 @@ scat list --json             # list serial ports as JSON
 scat /dev/ttyACM0            # connect at 115200 8N1
 scat COM3 --baud 921600      # Windows
 scat /dev/ttyACM0 --hex      # hex dump
+scat /dev/ttyACM0 --status   # status line: port, RX/TX, modes
 scat /dev/ttyACM0 --log session.log  # also append the session to a file (plain text)
 scat /dev/ttyACM0 --timestamp rel  # prefix lines with seconds since connect
 scat /dev/ttyACM0 --highlight 'fail|timeout'  # mark matches; log levels are coloured too
