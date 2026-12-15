@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "scat"
-version = "0.2.1"
+version = "0.2.99"
 dependencies = [
  "anyhow",
  "assert_cmd",
