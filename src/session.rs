@@ -16,7 +16,9 @@ use anyhow::{anyhow, Context, Result};
 use clap::ValueEnum;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -153,9 +155,11 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
     }
     let io_tx = tx.clone();
     let no_reconnect = args.no_reconnect;
-    thread::spawn(move || {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let io = thread::spawn(move || {
         let mut buf = [0; 4096];
-        loop {
+        while !stopped.load(Ordering::Relaxed) {
             let result = out_rx
                 .try_iter()
                 .try_for_each(|out| match out {
@@ -194,6 +198,9 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     }
                     loop {
                         thread::sleep(Duration::from_millis(250));
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
                         if let Ok(path) = transport.reconnect() {
                             break TransportEvent::Reconnected(path);
                         }
@@ -205,6 +212,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             }
         }
     });
+    let _io = IoThread(stop, Some(io));
 
     if tty {
         let input_tx = tx.clone();
@@ -643,6 +651,22 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         log.finish(Instant::now())?;
     }
     result
+}
+
+/// Stops the I/O thread on every return from `run`, so the transport is dropped:
+/// an RTT probe session takes the target out of debug mode on drop.
+struct IoThread(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+
+impl Drop for IoThread {
+    fn drop(&mut self) {
+        // A RAM scan for the RTT block can take a while; don't hang on exit.
+        const WAIT: Duration = Duration::from_secs(2);
+        self.0.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + WAIT;
+        while self.1.as_ref().is_some_and(|io| !io.is_finished()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 fn send(

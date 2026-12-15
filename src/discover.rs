@@ -77,6 +77,43 @@ pub fn find(text: &str) -> Result<String> {
     find_in(ports()?, text)
 }
 
+/// The probe `selector` picks, by the same rules as `--match`, or the only one.
+#[cfg(feature = "rtt")]
+pub fn find_probe(probes: Vec<ProbeListItem>, selector: Option<&str>) -> Result<ProbeListItem> {
+    if probes.is_empty() {
+        bail!("no debug probe found");
+    }
+    let mut matching = probes;
+    if let Some(text) = selector {
+        matching.retain(|probe| {
+            let info = &probe.info;
+            let usb = UsbPortInfo {
+                vid: info.vendor_id,
+                pid: info.product_id,
+                serial_number: info.serial_number.clone(),
+                manufacturer: None,
+                product: Some(info.identifier.clone()),
+                interface: None,
+            };
+            matches(&usb, text)
+        });
+    }
+    match (matching.len(), selector) {
+        (1, _) => Ok(matching.remove(0)),
+        (0, Some(text)) => {
+            bail!("no debug probe matches '{text}'\nrun 'scat list' to see available probes")
+        }
+        (_, Some(text)) => bail!(
+            "'{text}' matches more than one probe:\n{}",
+            probe_table(&matching)
+        ),
+        _ => bail!(
+            "more than one debug probe found: choose one with rtt:PROBE\n{}",
+            probe_table(&matching)
+        ),
+    }
+}
+
 pub fn pick() -> Result<Option<String>> {
     if !std::io::stdin().is_terminal()
         || !std::io::stdout().is_terminal()
@@ -361,6 +398,55 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.starts_with("'1234:abcd' matches more than one port:\nPORT"));
+    }
+
+    #[cfg(feature = "rtt")]
+    #[test]
+    fn selects_probes() {
+        use probe_rs::probe::{cmsisdap::CmsisDapFactory, DebugProbeInfo};
+        let probe = |name: &str, serial: &str| {
+            ProbeListItem::accessible(DebugProbeInfo::new(
+                name,
+                0x0483,
+                0x374b,
+                Some(serial.to_owned()),
+                &CmsisDapFactory,
+                None,
+                false,
+            ))
+        };
+        let probes = || {
+            vec![
+                probe("Alpha Link", "MadeUp1"),
+                probe("Beta Link", "MadeUp2"),
+            ]
+        };
+        let error = |result: Result<ProbeListItem>| result.unwrap_err().to_string();
+
+        assert_eq!(error(find_probe(Vec::new(), None)), "no debug probe found");
+        assert_eq!(
+            find_probe(vec![probe("Alpha Link", "MadeUp1")], None)
+                .unwrap()
+                .info
+                .identifier,
+            "Alpha Link"
+        );
+        assert_eq!(
+            find_probe(probes(), Some("beta")).unwrap().info.identifier,
+            "Beta Link"
+        );
+        assert_eq!(
+            find_probe(probes(), Some("madeup1"))
+                .unwrap()
+                .info
+                .identifier,
+            "Alpha Link"
+        );
+        assert!(error(find_probe(probes(), Some("gamma")))
+            .starts_with("no debug probe matches 'gamma'\n"));
+        assert!(error(find_probe(probes(), Some("0483:374b")))
+            .starts_with("'0483:374b' matches more than one probe:\nPROBE"));
+        assert!(error(find_probe(probes(), None)).starts_with("more than one debug probe found"));
     }
 
     #[test]
