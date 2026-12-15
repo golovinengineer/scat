@@ -56,6 +56,7 @@ scat                         # pick a port
 scat --match 303a:1001       # match a VID:PID, serial, product or manufacturer
 scat list                    # list serial ports and debug probes
 scat list --json             # the same as JSON; probes have "type": "probe"
+scat chips nrf54             # chip names for --chip
 scat /dev/ttyACM0            # connect at 115200 8N1
 scat COM3 --baud 921600      # Windows
 scat /dev/ttyACM0 --hex      # hex dump
@@ -70,6 +71,8 @@ scat rtt --elf target/thumbv7em-none-eabihf/debug/app  # RTT through the only de
 scat rtt:0483:374b --chip STM32F411RETx  # RTT through the probe matching 0483:374b, scanning RAM
 scat --help
 ```
+
+Without `--chip`, scat takes the chip from the `probe-rs run --chip` runner in `.cargo/config.toml` or from `Embed.toml`, else lets probe-rs detect it.
 
 `--status` keeps the bottom row with a scroll region, so output still reaches scrollback. It is off in tmux and screen, which keep history only for full-screen scrolling. Some terminals, such as Rex, push the screen into scrollback when a pane with a status line gets shorter, so shrinking a mostly empty pane can move its content and blank lines there.
 

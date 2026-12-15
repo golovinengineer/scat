@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use anyhow::{anyhow, bail, Context, Result};
-use probe_rs::config::RegistryError;
+use probe_rs::config::{Registry, RegistryError};
 use probe_rs::probe::list::{Accessibility::PermissionDenied, Lister};
 use probe_rs::rtt::{self, Rtt, ScanRegion};
 use probe_rs::{Error, Permissions, Session};
-use std::io;
+use regex_lite::Regex;
+use std::io::{self, Write};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -63,7 +64,7 @@ impl RttTransport {
             attach_tried: None,
             region,
             selector: selector.map(str::to_owned),
-            chip: args.chip.clone(),
+            chip: args.chip.clone().or_else(project_chip),
             under_reset: args.connect_under_reset,
             poll: args.rtt_poll,
             description: String::new(),
@@ -98,7 +99,7 @@ impl RttTransport {
         };
         let mut session = attached.map_err(|e| match e {
             Error::ChipNotFound(RegistryError::ChipAutodetectFailed) => {
-                anyhow!("{e}\nname the chip with --chip NAME")
+                anyhow!("{e}\nname the chip with --chip NAME; 'scat chips FILTER' lists the names")
             }
             e => anyhow!("cannot attach to the target: {e}"),
         })?;
@@ -126,6 +127,50 @@ pass --elf to pick the running firmware's block"
         self.session = Some(session);
         Ok(())
     }
+}
+
+/// `--chip X` in a `runner = ...` line, string or array form.
+const RUNNER_CHIP: &str = r#"(?m)^[ \t]*runner[ \t]*=.*?--chip[ \t"',=]+([\w.+-]+)"#;
+const EMBED_CHIP: &str = r#"(?m)^[ \t]*chip[ \t]*=[ \t]*"([^"]+)""#;
+
+fn capture(pattern: &str, text: &str) -> Option<String> {
+    let regex = Regex::new(pattern).expect("valid regex");
+    regex.captures(text).map(|captures| captures[1].to_owned())
+}
+
+/// The chip in the nearest of these files, from the current directory up, as cargo searches.
+fn chip_in(names: &[&str], pattern: &str) -> Option<String> {
+    let current = std::env::current_dir().ok()?;
+    current
+        .ancestors()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .find_map(|text| capture(pattern, &text))
+}
+
+fn project_chip() -> Option<String> {
+    chip_in(&[".cargo/config.toml", ".cargo/config"], RUNNER_CHIP)
+        .or_else(|| chip_in(&["Embed.local.toml", "Embed.toml"], EMBED_CHIP))
+}
+
+pub fn chips(filter: Option<&str>) -> Result<()> {
+    let registry = Registry::from_builtin_families();
+    let lowercase = filter.unwrap_or_default().to_lowercase();
+    let mut names: Vec<_> = registry
+        .families()
+        .iter()
+        .flat_map(|family| &family.variants)
+        .flat_map(|chip| chip.package_variants())
+        .map(String::as_str)
+        .filter(|name| name.to_lowercase().contains(&lowercase))
+        .collect();
+    if names.is_empty() {
+        bail!("no chip matches '{}'", filter.unwrap_or_default());
+    }
+    names.sort_unstable();
+    let output = names.join("\n") + "\n";
+    io::stdout().write_all(output.as_bytes())?;
+    Ok(())
 }
 
 impl Transport for RttTransport {
@@ -191,5 +236,43 @@ impl Transport for RttTransport {
         self.under_reset = false;
         self.attach()?;
         Ok(PATH.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_runner_chip() {
+        for (config, chip) in [
+            (
+                r#"runner = "probe-rs run --chip nRF52840_xxAA""#,
+                Some("nRF52840_xxAA"),
+            ),
+            (
+                r#"runner = "probe-rs run --chip=STM32F411RETx --protocol swd""#,
+                Some("STM32F411RETx"),
+            ),
+            (
+                r#"runner = ["probe-rs", "run", "--chip", "RP2040"]"#,
+                Some("RP2040"),
+            ),
+            (r#"# runner = "probe-rs run --chip nRF52840_xxAA""#, None),
+            (r#"runner = "probe-rs run""#, None),
+            (
+                "[target.thumbv7em-none-eabihf]\nrunner = \"probe-rs run --chip nRF54L15\"\n",
+                Some("nRF54L15"),
+            ),
+        ] {
+            assert_eq!(capture(RUNNER_CHIP, config).as_deref(), chip, "{config}");
+        }
+    }
+
+    #[test]
+    fn finds_embed_chip() {
+        let embed = "[default.general]\n  chip = \"nRF52840_xxAA\"\n";
+        assert_eq!(capture(EMBED_CHIP, embed).as_deref(), Some("nRF52840_xxAA"));
+        assert_eq!(capture(EMBED_CHIP, r#"# chip = "nRF52840_xxAA""#), None);
     }
 }

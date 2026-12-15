@@ -237,6 +237,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List the chip names probe-rs knows, for --chip
+    #[cfg(feature = "rtt")]
+    Chips {
+        /// Only show names containing this text
+        filter: Option<String>,
+    },
 }
 
 fn parse_duration(s: &str) -> Result<Duration, String> {
