@@ -104,7 +104,7 @@ pub struct Args {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// Serial port device path (e.g., /dev/ttyUSB0, COM3); omit to open the port picker
+    /// Serial port path (e.g. /dev/ttyUSB0, COM3), or rtt / rtt:PROBE for RTT through a debug probe; omit to open the picker
     pub port: Option<String>,
 
     /// Connect to the device with this VID:PID, serial number, or text in its product or manufacturer name
@@ -207,6 +207,26 @@ pub struct Args {
     /// Exit after this much time without data from the device (e.g. 500ms, 2s, 1m)
     #[arg(long, value_parser = parse_duration)]
     pub timeout: Option<Duration>,
+
+    /// RTT target chip as probe-rs names it (e.g. STM32F411RETx); default: auto-detect
+    #[cfg(feature = "rtt")]
+    #[arg(long, value_name = "NAME")]
+    pub chip: Option<String>,
+
+    /// Firmware ELF whose _SEGGER_RTT symbol locates the RTT control block; default: scan RAM
+    #[cfg(feature = "rtt")]
+    #[arg(long, value_name = "FILE")]
+    pub elf: Option<PathBuf>,
+
+    /// How often to poll RTT when there is no data
+    #[cfg(feature = "rtt")]
+    #[arg(long, value_name = "DURATION", default_value = "10ms", value_parser = parse_duration)]
+    pub rtt_poll: Duration,
+
+    /// Attach to the RTT target under reset
+    #[cfg(feature = "rtt")]
+    #[arg(long)]
+    pub connect_under_reset: bool,
 }
 
 #[derive(Subcommand, Debug)]

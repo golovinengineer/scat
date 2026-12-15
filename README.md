@@ -3,7 +3,7 @@
 A serial terminal for embedded developers, for Linux, macOS and Windows.
 Inspired by [tio](https://github.com/tio/tio): simple, with sensible defaults.
 
-RTT through [probe-rs](https://probe.rs) comes next: see [Planned](#planned) and the
+defmt and flashing through [probe-rs](https://probe.rs) come next: see [Planned](#planned) and the
 [milestones](https://github.com/golovinengineer/scat/milestones).
 
 ## Features
@@ -18,12 +18,12 @@ RTT through [probe-rs](https://probe.rs) comes next: see [Planned](#planned) and
 - Optional status line with port, connection state, RX/TX and modes
 - Hex view that fills rows as bytes arrive, local echo, line-ending and backspace mapping
 - DTR/RTS control, break, flow control and reset sequences (ESP32 auto-reset included)
+- RTT through a debug probe with probe-rs (`--no-default-features` builds serial only)
 - Works in pipes and redirects, with `--timeout` for scripts
 - Clear errors for missing, busy and permission-denied ports
 
 ## Planned
 
-- RTT via probe-rs (on by default, `--no-default-features` builds serial only)
 - defmt decoding over RTT and serial
 - Flash, reset and attach in one step (`cargo run` runner)
 - MCUmgr/SMP image management for MCUboot apps
@@ -66,6 +66,8 @@ scat /dev/ttyACM0 --highlight 'fail|timeout'  # mark matches; log levels are col
 scat /dev/ttyACM0 > log.txt  # capture to a file
 scat /dev/ttyUSB0 --reset esp32-reset --reset-on-connect  # reset an ESP32 on connect
 echo help | scat /dev/ttyACM0 --timeout 2s  # send, print the answer, exit
+scat rtt --elf target/thumbv7em-none-eabihf/debug/app  # RTT through the only debug probe
+scat rtt:0483:374b --chip STM32F411RETx  # RTT through the probe matching 0483:374b, scanning RAM
 scat --help
 ```
 

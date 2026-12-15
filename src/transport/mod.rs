@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "rtt")]
+pub mod rtt;
 pub mod serial;
 
 use std::io;

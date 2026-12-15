@@ -40,8 +40,29 @@ fn run(args: &Args) -> Result<()> {
         },
     };
 
+    if let Some(selector) = rtt_selector(&port) {
+        #[cfg(feature = "rtt")]
+        {
+            let transport = transport::rtt::RttTransport::open(selector, args)?;
+            return session::run(Box::new(transport), transport::rtt::PATH, args);
+        }
+        #[cfg(not(feature = "rtt"))]
+        {
+            let _ = selector;
+            anyhow::bail!("this scat was built without RTT support");
+        }
+    }
+
     let transport = transport::serial::SerialTransport::open(&port, args)?;
     session::run(Box::new(transport), &port, args)
+}
+
+/// `rtt` gives Some(None), `rtt:PROBE` Some(Some(PROBE)), a serial port None.
+fn rtt_selector(port: &str) -> Option<Option<&str>> {
+    match port.strip_prefix("rtt")? {
+        "" => Some(None),
+        rest => rest.strip_prefix(':').map(Some),
+    }
 }
 
 fn main() -> Result<()> {
@@ -55,5 +76,18 @@ fn main() -> Result<()> {
             Ok(())
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rtt_endpoints() {
+        assert_eq!(rtt_selector("rtt"), Some(None));
+        assert_eq!(rtt_selector("rtt:0483:374b"), Some(Some("0483:374b")));
+        assert_eq!(rtt_selector("rttx"), None);
+        assert_eq!(rtt_selector("/dev/ttyACM0"), None);
     }
 }
