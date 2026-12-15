@@ -14,6 +14,8 @@
 
 use anyhow::{bail, Result};
 use inquire::{error::InquireError, Select};
+#[cfg(feature = "rtt")]
+use probe_rs::probe::list::{Accessibility::PermissionDenied, Lister, ProbeListItem};
 use serde_json::{json, Value};
 use serialport::{SerialPortInfo, SerialPortType, UsbPortInfo};
 use std::io::{IsTerminal, Write};
@@ -162,15 +164,40 @@ pub fn board(usb: &UsbPortInfo) -> Option<&'static str> {
 
 pub fn list(json: bool) -> Result<()> {
     let ports = ports()?;
+    #[cfg(feature = "rtt")]
+    let probes = Lister::new().list_all_with_access();
     let mut output = if json {
-        serde_json::to_string_pretty(&ports.iter().map(to_json).collect::<Vec<_>>())?
-    } else if ports.is_empty() {
-        "No serial ports found".to_owned()
+        let devices: Vec<_> = ports.iter().map(to_json).collect();
+        #[cfg(feature = "rtt")]
+        let devices = devices
+            .into_iter()
+            .chain(probes.iter().map(probe_to_json))
+            .collect::<Vec<_>>();
+        serde_json::to_string_pretty(&devices)?
     } else {
-        table(&ports)
+        let output = if ports.is_empty() {
+            "No serial ports found".to_owned()
+        } else {
+            table(&ports)
+        };
+        #[cfg(feature = "rtt")]
+        let output = if probes.is_empty() {
+            output
+        } else {
+            format!("{output}\n\n{}", probe_table(&probes))
+        };
+        output
     };
     output.push('\n');
     std::io::stdout().write_all(output.as_bytes())?;
+    #[cfg(feature = "rtt")]
+    if probes
+        .iter()
+        .any(|probe| probe.accessibility == PermissionDenied)
+    {
+        // probe-rs reports PermissionDenied only on Linux.
+        eprintln!("some debug probes can't be opened: install the probe-rs udev rules, see https://probe.rs/docs/getting-started/probe-setup/");
+    }
     Ok(())
 }
 
@@ -215,9 +242,47 @@ fn table(ports: &[SerialPortInfo]) -> String {
         ],
         _ => [&port.port_name, "-", "-", "-", "-", "-"].map(str::to_owned),
     }));
+    align(&rows)
+}
 
-    let mut widths = [0; 6];
-    for row in &rows {
+#[cfg(feature = "rtt")]
+fn probe_to_json(probe: &ProbeListItem) -> Value {
+    let info = &probe.info;
+    json!({
+        "path": null,
+        "type": "probe",
+        "vid": format!("{:04x}", info.vendor_id),
+        "pid": format!("{:04x}", info.product_id),
+        "serial_number": info.serial_number,
+        "manufacturer": null,
+        "product": info.identifier,
+        "board": null,
+        "accessible": probe.accessibility != PermissionDenied,
+    })
+}
+
+#[cfg(feature = "rtt")]
+fn probe_table(probes: &[ProbeListItem]) -> String {
+    let mut rows = vec![["PROBE", "VID:PID", "SERIAL"].map(str::to_owned)];
+    rows.extend(probes.iter().map(|probe| {
+        let info = &probe.info;
+        let suffix = if probe.accessibility == PermissionDenied {
+            " (no access)"
+        } else {
+            ""
+        };
+        [
+            cell(Some(&info.identifier)) + suffix,
+            format!("{:04x}:{:04x}", info.vendor_id, info.product_id),
+            cell(info.serial_number.as_deref()),
+        ]
+    }));
+    align(&rows)
+}
+
+fn align<const N: usize>(rows: &[[String; N]]) -> String {
+    let mut widths = [0; N];
+    for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = cell.chars().count().max(*width);
         }

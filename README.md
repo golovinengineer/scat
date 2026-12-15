@@ -54,8 +54,8 @@ To build with Rust on Linux, install `pkg-config` and `libudev-dev` (Debian/Ubun
 ```bash
 scat                         # pick a port
 scat --match 303a:1001       # match a VID:PID, serial, product or manufacturer
-scat list                    # list serial ports
-scat list --json             # list serial ports as JSON
+scat list                    # list serial ports and debug probes
+scat list --json             # the same as JSON; probes have "type": "probe"
 scat /dev/ttyACM0            # connect at 115200 8N1
 scat COM3 --baud 921600      # Windows
 scat /dev/ttyACM0 --hex      # hex dump
