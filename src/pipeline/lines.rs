@@ -61,7 +61,7 @@ impl Lines {
         now: Instant,
         flush: bool,
     ) -> io::Result<()> {
-        let clock = (chrono::Local::now(), Instant::now());
+        let clock = (jiff::ZonedDateTime::now(), Instant::now());
         let (dim, undim) = if self.color {
             ("\x1b[2m", "\x1b[22m")
         } else {
@@ -102,8 +102,8 @@ impl Lines {
                 match self.timestamp {
                     Timestamp::Off => {}
                     Timestamp::Abs => {
-                        let time = clock.0 - clock.1.saturating_duration_since(at);
-                        write!(out, "{dim}[{}]{undim} ", time.format("%H:%M:%S%.3f"))?;
+                        let time = &clock.0 - clock.1.saturating_duration_since(at);
+                        write!(out, "{dim}[{}]{undim} ", time.strftime("%H:%M:%S%.3f"))?;
                     }
                     Timestamp::Rel => write!(out, "{dim}[{:>10.3}]{undim} ", secs(self.started))?,
                     Timestamp::Delta => write!(out, "{dim}[+{:>9.3}]{undim} ", secs(self.last))?,
