@@ -101,18 +101,21 @@ src/
 ### CLI shape
 
 ```
-scat                              # interactive picker (ports + probes)
+scat                              # picker: serial ports and RTT targets; connects if only one
 scat /dev/ttyACM0 [-b 921600]     # serial (tio-compatible form)
 scat --match 303a:1001            # match by VID:PID / serial / name substring
 scat my-board                     # named profile from config
-scat rtt [--chip nRF52840_xxAA] [--elf fw.elf] [--channel 0]
+scat rtt [--chip nRF52840_xxAA] [--elf fw.elf] [--channel 0]  # the only probe
+scat rtt:0483:374b                # RTT through this probe (VID:PID, serial or name)
 scat flash fw.elf [--chip ...] [--then rtt|serial]
 scat list [--json]                # ports + probes (keep --list as alias)
 ```
 
 The positional port and the subcommands can live side by side with clap
 `args_conflicts_with_subcommands`. A profile name and a port path are
-told apart by checking whether the path exists.
+told apart by checking whether the path exists. `rtt` and `rtt:PROBE`
+are endpoints like a port path, not a subcommand, so every terminal
+option works the same for both; `rtt` can't be a profile name.
 
 ---
 
@@ -179,30 +182,42 @@ instead of using tio.
 
 ### M3: RTT via probe-rs (`feature = "rtt"`)
 
-- [ ] `RttTransport`: open probe → attach to the target **without
-      halting it** → find the RTT control block → stream up-channel 0.
-      Down channel 0 takes keyboard input (RTT is full duplex: up
-      channels go target→host, down channels host→target).
-- [ ] Finding the control block: use the `_SEGGER_RTT` symbol from
-      `--elf`. Without an ELF, scan RAM (ranges from the probe-rs chip
-      target description).
+RTT is an endpoint like a serial port, not a separate mode: it shows up
+in the same picker and opens with the same terminal options.
+
+- [ ] probe-rs behind the `rtt` feature; `scat list` shows debug probes.
 - [ ] Choosing the chip, in priority order: `--chip`, then the profile,
       then the `probe-rs run --chip X` runner in `.cargo/config.toml`,
       then `Embed.toml`, then ARM auto-detection where probe-rs supports
       it. Otherwise fail with a clear error that names `scat chips
-      <filter>`.
-- [ ] Choosing the probe: `--probe VID:PID[:serial]`. Probes appear in
-      `scat list` next to serial ports.
+      <filter>`. Auto-discovery depends on this, so it comes first.
+- [ ] `RttTransport` and the `rtt[:PROBE]` endpoint: open the probe →
+      attach **without halting** the target → find the control block →
+      stream up-channel 0; down-channel 0 takes keyboard input. The
+      control block comes from the `_SEGGER_RTT` symbol in `--elf`,
+      otherwise a scan of the chip's RAM ranges. When it isn't there
+      yet (the firmware hasn't started), wait for it like serial waits
+      for a port. Linux: a udev rules hint when access is denied.
+- [ ] **Auto-discovery**: with no endpoint given, try each probe in
+      parallel with a time limit (attach, find the block, detach; never
+      reset). A probe with a target and an RTT block is an endpoint;
+      one endpoint in total connects right away, several open the
+      picker. A probe's own serial port (same USB serial number) is
+      grouped with it, so a board shows as one entry with two choices.
+      Probes without a known chip, target or RTT block stay out of the
+      picker; `scat list` shows them with the reason. An explicit port
+      never touches the probes.
 - [ ] **Multiple channels**: `--channel N`, `Ctrl-T 0-9` to switch, or
       `--channel all` with a `[ch1]` prefix on each line.
 - [ ] **Reconnect after target reset**: detect a lost or reinitialised
       control block (the address changed or the buffer pointers reset)
       and attach again. Same markers as serial.
 - [ ] Polling interval setting. Note the effect on halting/debugging
-      and on power-sensitive targets in the docs.
+      and on power-sensitive targets (attaching keeps debug clocks
+      running in sleep) in the docs.
 
-**Done when** `scat rtt --elf target/thumbv7em-none-eabihf/debug/app`
-works as easily as `scat /dev/ttyACM0`.
+**Done when** plain `scat` in a firmware project with one board attached
+opens its RTT output as easily as `scat /dev/ttyACM0` opens a port.
 
 ### M4: defmt decoding (`feature = "defmt"`)
 
@@ -270,9 +285,8 @@ also for MCUboot serial recovery mode.
 - **TCP transport** (`scat tcp://host:port`) for ser2net / ESP-Link /
   remote labs, and a **socket/pty server** so other tools can share the
   same connection (as tio does).
-- **Probe/port pairing**: link a CMSIS-DAP/ST-Link probe to its own VCP
-  serial port (same USB serial / hub location), so `scat flash --then
-  serial` needs no port argument.
+- `scat flash --then serial` without a port argument: use the probe's
+  own serial port, paired in M3.
 - `--tui` full-screen mode with split panes (several RTT channels, or
   serial + RTT side by side).
 - Search in the session (`Ctrl-T /`), filter mode.
@@ -299,6 +313,10 @@ also for MCUboot serial recovery mode.
    `Ctrl-T` is unbound in the Zephyr shell, and tio users already know it.
 3. **`rtt` is a default feature**: decided. `cargo install scat` includes
    RTT. `--no-default-features` gives a small serial-only build.
+4. **RTT is an endpoint, not a subcommand**: decided 2026-12-16. RTT
+   targets share the picker with serial ports (`scat rtt[:PROBE]` names
+   one), and a probe is listed there only when it has a target with an
+   RTT block.
 
 ## 8. Testing strategy
 
