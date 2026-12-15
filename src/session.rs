@@ -515,7 +515,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                     PathBuf::from(format!(
                                         "scat-{}-{}.log",
                                         name,
-                                        chrono::Local::now().format("%Y%m%d-%H%M%S")
+                                        jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S")
                                     ))
                                 });
                                 match open_log(&path, lines.timestamp) {
