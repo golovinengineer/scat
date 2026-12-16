@@ -253,7 +253,8 @@ fn terminal_session() {
     terminal.write_all(b"hi\r\x7f\x03").unwrap();
     assert_eq!(read_until(&master, b"hi\r\n\x08\x03"), b"hi\r\n\x08\x03");
     master.write_all(b"pong\r\n").unwrap();
-    assert_eq!(read_until(&terminal, b"pong\r\n"), b"pong\r\n");
+    let frame = b"\x1b[?2026hpong\r\n\x1b[?2026l";
+    assert_eq!(read_until(&terminal, frame), frame);
     terminal.write_all(b"\x14q").unwrap();
     assert!(wait_exit(&mut scat).success());
     let flags = tcgetattr(terminal_slave.as_fd()).unwrap().local_flags;

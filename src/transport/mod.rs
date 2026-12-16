@@ -17,7 +17,7 @@ pub mod rtt;
 pub mod serial;
 
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub trait Transport: Send {
     /// A timeout returns Ok(0).
@@ -27,6 +27,8 @@ pub trait Transport: Send {
     fn describe(&self) -> String;
     /// Tries once to find and reopen the device; returns its current path.
     fn reconnect(&mut self) -> anyhow::Result<String>;
+    /// Silence from the device that ends a burst, so the burst is drawn as one frame.
+    fn quiet(&self) -> Duration;
     /// A message for the user, taken once.
     fn notice(&mut self) -> Option<String> {
         None

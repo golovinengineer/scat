@@ -401,6 +401,11 @@ impl Transport for RttTransport {
         self.description.clone()
     }
 
+    fn quiet(&self) -> Duration {
+        // A read can catch the firmware mid-burst; the rest comes a poll later.
+        self.poll * 2
+    }
+
     fn notice(&mut self) -> Option<String> {
         self.notice.take()
     }

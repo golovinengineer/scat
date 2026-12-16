@@ -85,7 +85,6 @@ enum Event {
 }
 
 pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result<()> {
-    const IDLE: Duration = Duration::from_millis(50);
     const STATUS_EVERY: Duration = Duration::from_millis(200);
     let started = Instant::now();
     let mut hex = args.hex;
@@ -153,6 +152,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             &mut rts,
         );
     }
+    let quiet = transport.quiet();
     let io_tx = tx.clone();
     let no_reconnect = args.no_reconnect;
     let stop = Arc::new(AtomicBool::new(false));
@@ -256,6 +256,8 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         line: Vec::new(),
         extra: Vec::new(),
         tty,
+        pending: Vec::new(),
+        since: None,
     };
     let mut status = if tty && args.status {
         let multiplexor = std::env::var_os("TMUX").is_some()
@@ -322,7 +324,11 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     break lost.map_or(Ok(()), |e| Err(anyhow!("device disconnected: {e}")));
                 }
-                decoder.flush(&mut text);
+                // At MAX_BATCH mid-burst, a partial line waits for the rest.
+                let idle = Instant::now() >= last_rx + quiet;
+                if idle {
+                    decoder.flush(&mut text);
+                }
                 show(
                     &mut stdout,
                     &mut text,
@@ -330,10 +336,13 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     &mut lines,
                     &mut log,
                     Instant::now(),
-                    true,
+                    idle,
                 )?;
-                flush_at = None;
-                redraw = true;
+                if tty {
+                    preview(&mut stdout, decoder.as_ref())?;
+                }
+                flush_at = (!idle).then(|| last_rx + quiet);
+                redraw |= idle;
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break Ok(()),
@@ -348,7 +357,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 last_rx = now;
                 rx_bytes += data.len() as u64;
                 display(decoder.as_mut(), &args.map, hex, &data, &mut text);
-                show(
+                render(
                     &mut stdout,
                     &mut text,
                     &mut line_start,
@@ -357,10 +366,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     now,
                     false,
                 )?;
-                if tty {
-                    preview(&mut stdout, decoder.as_ref())?;
-                }
-                flush_at = Some(now + IDLE);
+                flush_at = Some(stdout.due(now, quiet));
             }
             Event::Device(TransportEvent::Disconnected(e)) => {
                 decoder.flush(&mut text);
@@ -433,19 +439,17 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                         }
                         if echo {
                             display(decoder.as_mut(), &args.map, hex, &data, &mut text);
-                            show(
+                            let now = Instant::now();
+                            render(
                                 &mut stdout,
                                 &mut text,
                                 &mut line_start,
                                 &mut lines,
                                 &mut log,
-                                Instant::now(),
+                                now,
                                 false,
                             )?;
-                            if tty {
-                                preview(&mut stdout, decoder.as_ref())?;
-                            }
-                            flush_at = Some(Instant::now() + IDLE);
+                            flush_at = Some(stdout.due(now, quiet));
                         }
                         let _ = out_tx.send(Out::Data(data));
                     }
@@ -472,6 +476,8 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             }
                         }
                         Command::Clear => {
+                            // `replay` redraws the line with the waiting output in it.
+                            stdout.draw()?;
                             stdout.write_all(b"\x1b[2J\x1b[H")?;
                             stdout.replay()?;
                             stdout.flush()?;
@@ -650,6 +656,11 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         Instant::now(),
         true,
     )?;
+    // Else the shell prompt goes on the device's unfinished line.
+    if tty && !line_start {
+        stdout.write_all(b"\r\n")?;
+        stdout.flush()?;
+    }
     if let Some(log) = log {
         log.finish(Instant::now())?;
     }
@@ -760,6 +771,9 @@ fn map_outgoing(args: &Args, data: Vec<u8>) -> Vec<u8> {
     }
 }
 
+/// The longest device output waits to be drawn while the device keeps sending.
+const MAX_BATCH: Duration = Duration::from_millis(50);
+
 /// Stdout that keeps the unfinished line as printed, so a message can move it below itself.
 struct Screen<'a> {
     out: io::StdoutLock<'a>,
@@ -767,12 +781,34 @@ struct Screen<'a> {
     /// The decoder's latest preview, drawn after `line`.
     extra: Vec<u8>,
     tty: bool,
+    /// Rendered output not drawn yet: a shell's redraw (erase the prompt, print a log line,
+    /// print the prompt) arrives in pieces, and drawn at once it doesn't blink.
+    pending: Vec<u8>,
+    since: Option<Instant>,
 }
 
 impl Screen<'_> {
     fn replay(&mut self) -> io::Result<()> {
         let line = [self.line.as_slice(), &self.extra].concat();
         self.out.write_all(&line)
+    }
+
+    /// When to draw: once the device is quiet, or MAX_BATCH after output began to wait.
+    fn due(&self, now: Instant, quiet: Duration) -> Instant {
+        (now + quiet).min(self.since.unwrap_or(now) + MAX_BATCH)
+    }
+
+    fn draw(&mut self) -> io::Result<()> {
+        self.since = None;
+        let pending = std::mem::take(&mut self.pending);
+        if self.tty && !pending.is_empty() {
+            // Synchronized output: terminals that know it draw the batch as one frame.
+            self.out
+                .write_all(&[b"\x1b[?2026h", pending.as_slice(), b"\x1b[?2026l"].concat())?;
+        } else {
+            self.out.write_all(&pending)?;
+        }
+        self.out.flush()
     }
 }
 
@@ -802,7 +838,22 @@ fn display(decoder: &mut dyn Decoder, map: &[Map], hex: bool, data: &[u8], text:
     }
 }
 
+/// Renders and draws `text`, with what was waiting.
 fn show(
+    out: &mut Screen,
+    text: &mut String,
+    line_start: &mut bool,
+    lines: &mut Lines,
+    log: &mut Option<Log>,
+    now: Instant,
+    flush: bool,
+) -> io::Result<()> {
+    render(out, text, line_start, lines, log, now, flush)?;
+    out.draw()
+}
+
+/// Logs and stamps `text` as it arrives, but leaves drawing it to `Screen::draw`.
+fn render(
     out: &mut Screen,
     text: &mut String,
     line_start: &mut bool,
@@ -832,8 +883,11 @@ fn show(
         Some(end) => out.line = shown[end..].to_vec(),
         None => out.line.extend_from_slice(&shown),
     }
-    out.write_all(&shown)?;
-    out.flush()
+    if !shown.is_empty() {
+        out.since.get_or_insert(now);
+        out.pending.extend_from_slice(&shown);
+    }
+    Ok(())
 }
 
 fn notice(out: &mut Screen, line_start: bool, msg: &str) -> io::Result<()> {
@@ -850,6 +904,8 @@ fn marker(out: &mut Screen, tty: bool, line_start: bool, msg: &str) -> io::Resul
 
 /// Prints `msg` on lines of its own, moving the unfinished line below it.
 fn message(out: &mut Screen, line_start: bool, msg: &str) -> io::Result<()> {
+    // `line` and `line_start` already count the waiting output.
+    out.draw()?;
     if !line_start {
         let cols = crossterm::terminal::size().map_or(usize::MAX, |(cols, _)| cols.max(1).into());
         let line = String::from_utf8_lossy(&out.line);
