@@ -210,18 +210,24 @@ pub struct Args {
 
     /// RTT target chip as probe-rs names it (e.g. STM32F411RETx); default: auto-detect
     #[cfg(feature = "rtt")]
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, global = true, value_name = "NAME")]
     pub chip: Option<String>,
 
     /// Firmware ELF whose _SEGGER_RTT symbol locates the RTT control block; default: the project's build if its block is in RAM, else scan RAM
     #[cfg(feature = "rtt")]
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, global = true, value_name = "FILE")]
     pub elf: Option<PathBuf>,
 
     /// Debug probe clock in kHz; default: 4000 or 2000, whichever the probe takes, and 400 if attaching fails at it
     #[cfg(feature = "rtt")]
-    #[arg(long, value_name = "KHZ")]
+    #[arg(long, global = true, value_name = "KHZ")]
     pub speed: Option<u32>,
+
+    /// Don't attach to debug probes to find RTT targets for the picker and `scat list`:
+    /// letting go of a probe halts its target's cores for a moment
+    #[cfg(feature = "rtt")]
+    #[arg(long, global = true)]
+    pub no_rtt_discovery: bool,
 
     /// How often to poll RTT when there is no data
     #[cfg(feature = "rtt")]

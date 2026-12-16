@@ -26,17 +26,17 @@ use cli::{Args, Command};
 
 fn run(args: &Args) -> Result<()> {
     match args.command {
-        Some(Command::List { json }) => return discover::list(json),
+        Some(Command::List { json }) => return discover::list(json, args),
         #[cfg(feature = "rtt")]
         Some(Command::Chips { ref filter }) => return transport::rtt::chips(filter.as_deref()),
-        None if args.list => return discover::list(false),
+        None if args.list => return discover::list(false, args),
         None => {}
     }
 
     let port = match (&args.port, &args.matching) {
         (Some(port), _) => port.clone(),
         (None, Some(text)) => discover::find(text)?,
-        (None, None) => match discover::pick()? {
+        (None, None) => match discover::pick(args)? {
             Some(port) => port,
             None => return Ok(()),
         },

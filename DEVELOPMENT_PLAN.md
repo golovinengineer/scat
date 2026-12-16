@@ -185,25 +185,25 @@ instead of using tio.
 RTT is an endpoint like a serial port, not a separate mode: it shows up
 in the same picker and opens with the same terminal options.
 
-- [ ] probe-rs behind the `rtt` feature; `scat list` shows debug probes.
-- [ ] Choosing the chip, in priority order: `--chip`, then the profile,
+- [x] probe-rs behind the `rtt` feature; `scat list` shows debug probes.
+- [x] Choosing the chip, in priority order: `--chip`, then the profile,
       then the `probe-rs run --chip X` runner in `.cargo/config.toml`,
       then `Embed.toml`, then ARM auto-detection where probe-rs supports
       it. Otherwise fail with a clear error that names `scat chips
       <filter>`. Auto-discovery depends on this, so it comes first.
-- [ ] `RttTransport` and the `rtt[:PROBE]` endpoint: open the probe →
+- [x] `RttTransport` and the `rtt[:PROBE]` endpoint: open the probe →
       attach **without halting** the target → find the control block →
       stream up-channel 0; down-channel 0 takes keyboard input. The
       control block comes from the `_SEGGER_RTT` symbol in `--elf`,
       otherwise a scan of the chip's RAM ranges. When it isn't there
       yet (the firmware hasn't started), wait for it like serial waits
       for a port. Linux: a udev rules hint when access is denied.
-- [ ] **Auto-discovery**: with no endpoint given, try each probe in
+- [x] **Auto-discovery**: with no endpoint given, try each probe in
       parallel with a time limit (attach, find the block, detach; never
       reset). A probe with a target and an RTT block is an endpoint;
       one endpoint in total connects right away, several open the
-      picker. A probe's own serial port (same USB serial number) is
-      grouped with it, so a board shows as one entry with two choices.
+      picker. A probe's RTT target is listed right after its own serial
+      ports (same USB serial number).
       Probes without a known chip, target or RTT block stay out of the
       picker; `scat list` shows them with the reason. An explicit port
       never touches the probes.
