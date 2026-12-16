@@ -19,8 +19,10 @@ use probe_rs::rtt::{self, Rtt};
 use probe_rs::{Core, Error, MemoryInterface, Permissions, Session};
 use regex_lite::Regex;
 use std::cmp::Reverse;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -46,6 +48,8 @@ pub struct RttTransport {
     rtt: Option<Rtt>,
     /// The control block's address from `--elf`; without it RAM is scanned.
     elf_block: Option<u64>,
+    /// Control block addresses in RAM from the project's builds, newest first.
+    project_blocks: Vec<u64>,
     scan: Option<Scan>,
     next_attach: Option<Instant>,
     notice: Option<String>,
@@ -74,6 +78,7 @@ impl RttTransport {
             session: None,
             rtt: None,
             elf_block,
+            project_blocks: Vec::new(),
             scan: None,
             next_attach: None,
             notice: None,
@@ -149,18 +154,72 @@ impl RttTransport {
                 core.run()?;
             }
         }
-        // A wrong --elf fails here, not as a disconnect; a block not set up yet is waited for.
-        if let Some(address) = self.elf_block {
-            match Rtt::attach_at(&mut session.core(0)?, address) {
+        match self.elf_block {
+            // A wrong --elf fails here, not as a disconnect; a block not set up yet is waited for.
+            Some(address) => match Rtt::attach_at(&mut session.core(0)?, address) {
                 Ok(rtt) => self.rtt = Some(rtt),
                 Err(rtt::Error::ControlBlockNotFound) => {}
                 Err(e) => bail!("no RTT control block at {address:#x} from --elf: {e}"),
+            },
+            // An address outside RAM, from another chip's build, may be a register that reading changes.
+            None => {
+                let ram = ram(&session.core(0)?);
+                self.project_blocks = project_blocks()
+                    .into_iter()
+                    .filter(|address| ram.iter().any(|range| range.contains(address)))
+                    .collect();
             }
         }
         self.description = format!("{PATH} {} {}", info.identifier, session.target().name);
         self.session = Some(session);
         Ok(())
     }
+}
+
+fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+}
+
+/// Control block addresses in the firmware builds from the current directory up, newest first:
+/// Zephyr's `build/zephyr/zephyr.elf` (or `build/<app>/...` with sysbuild)
+/// and cargo's `target/<triple>/{debug,release}/<bin>`.
+fn project_blocks() -> Vec<u64> {
+    let Ok(current) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let mut builds: Vec<_> = current
+        .ancestors()
+        .flat_map(|dir| {
+            let cargo = entries(&dir.join("target"))
+                .flat_map(|triple| [triple.join("debug"), triple.join("release")])
+                .flat_map(|profile| entries(&profile))
+                .filter(|path| path.extension().is_none());
+            let build = dir.join("build");
+            let zephyr = entries(&build)
+                .chain([build])
+                .map(|app| app.join("zephyr/zephyr.elf"));
+            zephyr.chain(cargo)
+        })
+        .filter_map(|path| {
+            let meta = path.metadata().ok().filter(|meta| meta.is_file())?;
+            let mut magic = [0; 4];
+            File::open(&path)
+                .and_then(|mut file| file.read_exact(&mut magic))
+                .ok()?;
+            // Only ELF files are read whole: target/ also holds big non-ELF artifacts.
+            (magic == *b"\x7fELF").then_some(())?;
+            let modified = meta.modified().ok()?;
+            let elf = std::fs::read(&path).ok()?;
+            let address = rtt::find_rtt_control_block_in_raw_file(&elf).ok()??;
+            Some((Reverse(modified), address))
+        })
+        .collect();
+    builds.sort_unstable();
+    builds.into_iter().map(|(_, address)| address).collect()
 }
 
 /// `--chip X` in a `runner = ...` line, string or array form.
@@ -187,17 +246,20 @@ fn project_chip() -> Option<String> {
         .or_else(|| chip_in(&["Embed.local.toml", "Embed.toml"], EMBED_CHIP))
 }
 
+fn ram(core: &Core) -> Vec<Range<u64>> {
+    core.memory_regions()
+        .filter_map(MemoryRegion::as_ram_region)
+        .filter(|region| !region.is_alias)
+        .map(|region| region.range.clone())
+        .collect()
+}
+
 /// Finds control blocks a RAM chunk at a time, so the first is used without reading the rest.
 struct Scan(Vec<Range<u64>>);
 
 impl Scan {
     fn new(core: &Core) -> Self {
-        let mut ranges: Vec<_> = core
-            .memory_regions()
-            .filter_map(MemoryRegion::as_ram_region)
-            .filter(|region| !region.is_alias)
-            .map(|region| region.range.clone())
-            .collect();
+        let mut ranges = ram(core);
         // Taken from the end: lowest address first.
         ranges.sort_by_key(|range| Reverse(range.start));
         Self(ranges)
@@ -271,7 +333,16 @@ impl Transport for RttTransport {
                     };
                     self.next_attach = Some(Instant::now() + ATTACH_INTERVAL);
                 }
-                None => self.scan = Some(Scan::new(&core)),
+                // A project build counts only if its block is in RAM: it may be stale.
+                None => {
+                    self.rtt = self
+                        .project_blocks
+                        .iter()
+                        .find_map(|&address| Rtt::attach_at(&mut core, address).ok());
+                    if self.rtt.is_none() {
+                        self.scan = Some(Scan::new(&core));
+                    }
+                }
             }
         }
         // Scanning goes on after the first block, to tell about the others.
