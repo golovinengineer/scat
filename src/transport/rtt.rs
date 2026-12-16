@@ -34,6 +34,10 @@ const ATTACH_INTERVAL: Duration = Duration::from_millis(500);
 const SCAN_CHUNK: u64 = 4096;
 /// How long a write waits for the target to drain a full down channel before dropping the rest.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Probe clocks tried in turn: most probes start at 400 to 1800 kHz, which makes RAM reads slow.
+const FAST_KHZ: [u32; 2] = [4000, 2000];
+/// The fallback clock, which every probe takes; ST-Link V3 keeps the last clock set, so it's set explicitly.
+const SAFE_KHZ: u32 = 400;
 /// Stands in for a port path in the session (status line, log file name).
 pub const PATH: &str = "rtt";
 
@@ -48,6 +52,7 @@ pub struct RttTransport {
     selector: Option<String>,
     chip: Option<String>,
     under_reset: bool,
+    speed: Option<u32>,
     poll: Duration,
     description: String,
 }
@@ -75,6 +80,7 @@ impl RttTransport {
             selector: selector.map(str::to_owned),
             chip: args.chip.clone().or_else(project_chip),
             under_reset: args.connect_under_reset,
+            speed: args.speed,
             poll: args.rtt_poll,
             description: String::new(),
         };
@@ -93,19 +99,42 @@ impl RttTransport {
             self.selector.as_deref(),
         )?;
         let info = &probe.info;
-        let opened = info.open().map_err(|e| {
-            let hint = if probe.accessibility == PermissionDenied {
-                "\ninstall the probe-rs udev rules, see https://probe.rs/docs/getting-started/probe-setup/"
+        let attach = |fast: bool| -> Result<Result<Session, Error>> {
+            let mut opened = info.open().map_err(|e| {
+                let hint = if probe.accessibility == PermissionDenied {
+                    "\ninstall the probe-rs udev rules, see https://probe.rs/docs/getting-started/probe-setup/"
+                } else {
+                    ""
+                };
+                anyhow!("cannot open {}: {e}{hint}", info.identifier)
+            })?;
+            match self.speed {
+                Some(khz) => {
+                    opened
+                        .set_speed(khz)
+                        .with_context(|| format!("--speed {khz}"))?;
+                }
+                // WCH-Link starts above these: it's left alone.
+                None if fast => {
+                    _ = FAST_KHZ
+                        .iter()
+                        .any(|&khz| opened.speed_khz() >= khz || opened.set_speed(khz).is_ok())
+                }
+                None => _ = opened.set_speed(SAFE_KHZ),
+            }
+            let chip = self.chip.as_deref();
+            Ok(if self.under_reset {
+                opened.attach_under_reset(chip, Permissions::default())
             } else {
-                ""
-            };
-            anyhow!("cannot open {}: {e}{hint}", info.identifier)
-        })?;
-        let chip = self.chip.as_deref();
-        let attached = if self.under_reset {
-            opened.attach_under_reset(chip, Permissions::default())
-        } else {
-            opened.attach(chip, Permissions::default())
+                opened.attach(chip, Permissions::default())
+            })
+        };
+        let attached = match attach(true)? {
+            // Long or noisy wires may work only at a low clock.
+            Err(e) if self.speed.is_none() && !matches!(e, Error::ChipNotFound(_)) => {
+                attach(false)?
+            }
+            attached => attached,
         };
         let mut session = attached.map_err(|e| match e {
             Error::ChipNotFound(RegistryError::ChipAutodetectFailed) => {
