@@ -27,6 +27,8 @@ use cli::{Args, Command};
 fn run(args: &Args) -> Result<()> {
     match args.command {
         Some(Command::List { json }) => return discover::list(json),
+        #[cfg(feature = "rtt")]
+        Some(Command::Chips { ref filter }) => return transport::rtt::chips(filter.as_deref()),
         None if args.list => return discover::list(false),
         None => {}
     }
