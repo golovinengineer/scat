@@ -213,7 +213,7 @@ pub struct Args {
     #[arg(long, value_name = "NAME")]
     pub chip: Option<String>,
 
-    /// Firmware ELF whose _SEGGER_RTT symbol locates the RTT control block; default: scan RAM
+    /// Firmware ELF whose _SEGGER_RTT symbol locates the RTT control block; default: the project's build if its block is in RAM, else scan RAM
     #[cfg(feature = "rtt")]
     #[arg(long, value_name = "FILE")]
     pub elf: Option<PathBuf>,

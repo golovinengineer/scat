@@ -33,7 +33,16 @@ pub struct SerialTransport {
     location: Option<String>,
     dtr: Option<bool>,
     rts: Option<bool>,
+    quiet: Duration,
 }
+
+/// Four characters of 10 bits: gaps inside a burst are shorter.
+const QUIET_BITS: u64 = 40;
+/// USB serial adapters deliver data in 1 ms frames, whatever the baud rate.
+const MIN_QUIET: Duration = Duration::from_millis(5);
+/// FTDI chips send a part-filled packet only when their 16 ms latency timer expires.
+const FTDI_QUIET: Duration = Duration::from_millis(20);
+const FTDI_VID: u16 = 0x0403;
 
 impl SerialTransport {
     pub fn open(port_name: &str, args: &Args) -> Result<Self> {
@@ -92,6 +101,11 @@ impl SerialTransport {
             }
         }
         let location = usb_location(&name);
+        let min_quiet = if usb.as_ref().is_some_and(|usb| usb.vid == FTDI_VID) {
+            FTDI_QUIET
+        } else {
+            MIN_QUIET
+        };
 
         Ok(Self {
             builder,
@@ -103,6 +117,12 @@ impl SerialTransport {
             location,
             dtr: args.dtr,
             rts: args.rts,
+            // Baud 0 (pseudo-terminals on macOS) has no character time.
+            quiet: (1_000_000 * QUIET_BITS)
+                .checked_div(args.baud.into())
+                .map_or(min_quiet, |micros| {
+                    min_quiet.max(Duration::from_micros(micros))
+                }),
         })
     }
 
@@ -226,6 +246,10 @@ impl Transport for SerialTransport {
 
     fn describe(&self) -> String {
         format!("{} {}", self.path, self.settings)
+    }
+
+    fn quiet(&self) -> Duration {
+        self.quiet
     }
 
     fn reconnect(&mut self) -> anyhow::Result<String> {
