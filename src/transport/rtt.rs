@@ -13,12 +13,14 @@
 // limitations under the License.
 
 use anyhow::{anyhow, bail, Context, Result};
-use probe_rs::config::{Registry, RegistryError};
+use probe_rs::config::{MemoryRegion, Registry, RegistryError};
 use probe_rs::probe::list::{Accessibility::PermissionDenied, Lister};
-use probe_rs::rtt::{self, Rtt, ScanRegion};
-use probe_rs::{Error, Permissions, Session};
+use probe_rs::rtt::{self, Rtt};
+use probe_rs::{Core, Error, MemoryInterface, Permissions, Session};
 use regex_lite::Regex;
+use std::cmp::Reverse;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,8 @@ use crate::discover;
 
 /// How often to look for a control block that isn't there yet.
 const ATTACH_INTERVAL: Duration = Duration::from_millis(500);
+/// RAM read per scan step: an early block is found fast, and output flows during the scan.
+const SCAN_CHUNK: u64 = 4096;
 /// How long a write waits for the target to drain a full down channel before dropping the rest.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Stands in for a port path in the session (status line, log file name).
@@ -36,8 +40,11 @@ pub const PATH: &str = "rtt";
 pub struct RttTransport {
     session: Option<Session>,
     rtt: Option<Rtt>,
-    attach_tried: Option<Instant>,
-    region: ScanRegion,
+    /// The control block's address from `--elf`; without it RAM is scanned.
+    elf_block: Option<u64>,
+    scan: Option<Scan>,
+    next_attach: Option<Instant>,
+    notice: Option<String>,
     selector: Option<String>,
     chip: Option<String>,
     under_reset: bool,
@@ -47,22 +54,24 @@ pub struct RttTransport {
 
 impl RttTransport {
     pub fn open(selector: Option<&str>, args: &Args) -> Result<Self> {
-        let region = match &args.elf {
+        let elf_block = match &args.elf {
             Some(path) => {
                 let elf =
                     std::fs::read(path).with_context(|| format!("--elf {}", path.display()))?;
                 let address = rtt::find_rtt_control_block_in_raw_file(&elf)
                     .with_context(|| format!("--elf {}", path.display()))?
                     .ok_or_else(|| anyhow!("{} has no _SEGGER_RTT symbol", path.display()))?;
-                ScanRegion::Exact(address)
+                Some(address)
             }
-            None => ScanRegion::Ram,
+            None => None,
         };
         let mut transport = Self {
             session: None,
             rtt: None,
-            attach_tried: None,
-            region,
+            elf_block,
+            scan: None,
+            next_attach: None,
+            notice: None,
             selector: selector.map(str::to_owned),
             chip: args.chip.clone().or_else(project_chip),
             under_reset: args.connect_under_reset,
@@ -77,7 +86,8 @@ impl RttTransport {
         // A probe is opened exclusively: the old session would block the new one.
         self.session = None;
         self.rtt = None;
-        self.attach_tried = None;
+        self.scan = None;
+        self.next_attach = None;
         let probe = discover::find_probe(
             Lister::new().list_all_with_access(),
             self.selector.as_deref(),
@@ -110,19 +120,14 @@ impl RttTransport {
                 core.run()?;
             }
         }
-        // Fail early on a block scat can't use; a missing one may still appear.
-        self.rtt = match Rtt::attach_region(&mut session.core(0)?, &self.region) {
-            Ok(rtt) => Some(rtt),
-            Err(rtt::Error::ControlBlockNotFound) => None,
-            Err(e @ rtt::Error::MultipleControlBlocksFound(_)) => {
-                bail!(
-                    "{e}
-pass --elf to pick the running firmware's block"
-                )
+        // A wrong --elf fails here, not as a disconnect; a block not set up yet is waited for.
+        if let Some(address) = self.elf_block {
+            match Rtt::attach_at(&mut session.core(0)?, address) {
+                Ok(rtt) => self.rtt = Some(rtt),
+                Err(rtt::Error::ControlBlockNotFound) => {}
+                Err(e) => bail!("no RTT control block at {address:#x} from --elf: {e}"),
             }
-            Err(e) => return Err(e.into()),
-        };
-        self.attach_tried = Some(Instant::now());
+        }
         self.description = format!("{PATH} {} {}", info.identifier, session.target().name);
         self.session = Some(session);
         Ok(())
@@ -153,6 +158,49 @@ fn project_chip() -> Option<String> {
         .or_else(|| chip_in(&["Embed.local.toml", "Embed.toml"], EMBED_CHIP))
 }
 
+/// Finds control blocks a RAM chunk at a time, so the first is used without reading the rest.
+struct Scan(Vec<Range<u64>>);
+
+impl Scan {
+    fn new(core: &Core) -> Self {
+        let mut ranges: Vec<_> = core
+            .memory_regions()
+            .filter_map(MemoryRegion::as_ram_region)
+            .filter(|region| !region.is_alias)
+            .map(|region| region.range.clone())
+            .collect();
+        // Taken from the end: lowest address first.
+        ranges.sort_by_key(|range| Reverse(range.start));
+        Self(ranges)
+    }
+
+    /// The valid control blocks that start in the next chunk.
+    fn step(&mut self, core: &mut Core) -> Vec<Rtt> {
+        let Some(range) = self.0.last_mut() else {
+            return Vec::new();
+        };
+        let start = range.start;
+        let end = range.end.min(start + SCAN_CHUNK);
+        let id_len = Rtt::RTT_ID.len() as u64;
+        // Past the chunk's end, to find an ID that crosses it.
+        let mut mem = vec![0; (range.end.min(end + id_len - 1) - start) as usize];
+        range.start = end;
+        if range.is_empty() {
+            self.0.pop();
+        }
+        // Clock-gated or unpowered RAM faults; probe-rs's own scan skips it too.
+        if core.read(start, &mut mem).is_err() {
+            return Vec::new();
+        }
+        mem.windows(Rtt::RTT_ID.len())
+            .enumerate()
+            .filter(|(_, window)| *window == Rtt::RTT_ID)
+            // The ID bytes alone, such as a copy in a buffer, aren't a block.
+            .filter_map(|(offset, _)| Rtt::attach_at(core, start + offset as u64).ok())
+            .collect()
+    }
+}
+
 pub fn chips(filter: Option<&str>) -> Result<()> {
     let registry = Registry::from_builtin_families();
     let lowercase = filter.unwrap_or_default().to_lowercase();
@@ -180,25 +228,47 @@ impl Transport for RttTransport {
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "probe disconnected"))?;
         let mut core = session.core(0).map_err(io::Error::other)?;
+        // The firmware may not have set up the control block yet: wait for it.
         if self.rtt.is_none()
-            && self
-                .attach_tried
-                .is_none_or(|tried| tried.elapsed() >= ATTACH_INTERVAL)
+            && self.scan.is_none()
+            && self.next_attach.is_none_or(|next| next <= Instant::now())
         {
-            // The firmware may not have set up the control block yet: wait for it.
-            match Rtt::attach_region(&mut core, &self.region) {
-                Ok(rtt) => self.rtt = Some(rtt),
-                Err(rtt::Error::ControlBlockNotFound) => {}
-                Err(e) => return Err(io::Error::other(e)),
+            match self.elf_block {
+                Some(address) => {
+                    self.rtt = match Rtt::attach_at(&mut core, address) {
+                        Ok(rtt) => Some(rtt),
+                        Err(rtt::Error::ControlBlockNotFound) => None,
+                        Err(e) => return Err(io::Error::other(e)),
+                    };
+                    self.next_attach = Some(Instant::now() + ATTACH_INTERVAL);
+                }
+                None => self.scan = Some(Scan::new(&core)),
             }
-            // From the end of the scan, which can take seconds on a large RAM.
-            self.attach_tried = Some(Instant::now());
+        }
+        // Scanning goes on after the first block, to tell about the others.
+        if let Some(scan) = &mut self.scan {
+            for block in scan.step(&mut core) {
+                match &self.rtt {
+                    None => self.rtt = Some(block),
+                    Some(rtt) => {
+                        self.notice.get_or_insert_with(|| format!(
+                            "RTT control blocks at {:#x} and {:#x}; showing the first, pass --elf to pick the running firmware's",
+                            rtt.ptr(),
+                            block.ptr()
+                        ));
+                    }
+                }
+            }
+            if scan.0.is_empty() {
+                self.scan = None;
+                self.next_attach = Some(Instant::now() + ATTACH_INTERVAL);
+            }
         }
         let n = match self.rtt.as_mut().and_then(|rtt| rtt.up_channel(0)) {
             Some(channel) => channel.read(&mut core, buf).map_err(io::Error::other)?,
             None => 0,
         };
-        if n == 0 {
+        if n == 0 && self.scan.is_none() {
             sleep(self.poll);
         }
         Ok(n)
@@ -229,6 +299,10 @@ impl Transport for RttTransport {
 
     fn describe(&self) -> String {
         self.description.clone()
+    }
+
+    fn notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     fn reconnect(&mut self) -> Result<String> {

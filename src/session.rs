@@ -80,7 +80,7 @@ enum Event {
     Device(TransportEvent),
     Input(crossterm::event::Event),
     Stdin(Vec<u8>),
-    ControlFailed(io::Error),
+    Notice(String),
     Quit,
 }
 
@@ -182,12 +182,15 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             )),
                         };
                         if let Err(error) = result {
-                            let _ = io_tx.send(Event::ControlFailed(error));
+                            let _ = io_tx.send(Event::Notice(format!("control lines: {error}")));
                         }
                         Ok(())
                     }
                 })
                 .and_then(|()| transport.read(&mut buf));
+            if let Some(msg) = transport.notice() {
+                let _ = io_tx.send(Event::Notice(msg));
+            }
             let event = match result {
                 Ok(0) => continue,
                 Ok(n) => TransportEvent::Data(buf[..n].to_vec(), Instant::now()),
@@ -402,11 +405,11 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 }
                 let _ = out_tx.send(Out::Data(data));
             }
-            Event::ControlFailed(error) => {
+            Event::Notice(msg) => {
                 if tty {
-                    notice(&mut stdout, line_start, &format!("control lines: {error}"))?;
+                    notice(&mut stdout, line_start, &msg)?;
                 } else {
-                    eprintln!("[scat] control lines: {error}");
+                    eprintln!("[scat] {msg}");
                 }
             }
             Event::Quit => break Ok(()),
