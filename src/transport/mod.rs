@@ -27,6 +27,10 @@ pub trait Transport: Send {
     fn describe(&self) -> String;
     /// Tries once to find and reopen the device; returns its current path.
     fn reconnect(&mut self) -> anyhow::Result<String>;
+    /// A message for the user, taken once.
+    fn notice(&mut self) -> Option<String> {
+        None
+    }
     /// VID:PID of the USB device behind the transport.
     fn usb_id(&self) -> Option<(u16, u16)> {
         None

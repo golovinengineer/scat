@@ -218,6 +218,11 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     pub elf: Option<PathBuf>,
 
+    /// Debug probe clock in kHz; default: 4000 or 2000, whichever the probe takes, and 400 if attaching fails at it
+    #[cfg(feature = "rtt")]
+    #[arg(long, value_name = "KHZ")]
+    pub speed: Option<u32>,
+
     /// How often to poll RTT when there is no data
     #[cfg(feature = "rtt")]
     #[arg(long, value_name = "DURATION", default_value = "10ms", value_parser = parse_duration)]
