@@ -32,6 +32,13 @@ pub fn ports() -> Result<Vec<SerialPortInfo>> {
             && port.port_name != "/dev/cu.Bluetooth-Incoming-Port"
             && port.port_name != "/dev/cu.debug-console"
     });
+    // The kernel makes ttyS0-31 whether or not a UART is there; sysfs gives those type 0.
+    #[cfg(target_os = "linux")]
+    ports.retain(|port| {
+        let name = port.port_name.trim_start_matches("/dev/");
+        !std::fs::read_to_string(format!("/sys/class/tty/{name}/type"))
+            .is_ok_and(|kind| kind.trim() == "0")
+    });
     sort(&mut ports);
     #[cfg(windows)]
     for port in &mut ports {

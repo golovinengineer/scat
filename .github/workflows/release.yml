@@ -1,9 +1,9 @@
 name: Release
 
-# A pushed tag vX.Y.Z on main builds the binaries, publishes them in a GitHub
-# Release and then publishes the crate to crates.io and updates the Homebrew,
-# Scoop and APT repositories. Run by hand, or by a pull request that changes
-# this file, it only builds: a dry run.
+# A pushed tag vX.Y.Z on main, or on a release-X.Y branch for a patch release,
+# builds the binaries, publishes them in a GitHub Release and then publishes the
+# crate to crates.io and updates the Homebrew, Scoop and APT repositories. Run
+# by hand, or by a pull request that changes this file, it only builds: a dry run.
 
 on:
   push:
@@ -37,8 +37,8 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match the Cargo version $version"
             exit 1
           fi
-          if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "::error::Tag $GITHUB_REF_NAME is not on main"
+          if ! git branch -r --contains HEAD | grep -qE '^ *origin/(main|release-[0-9]+\.[0-9]+)$'; then
+            echo "::error::Tag $GITHUB_REF_NAME is not on main or a release-X.Y branch"
             exit 1
           fi
 
