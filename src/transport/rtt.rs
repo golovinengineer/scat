@@ -14,7 +14,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use probe_rs::config::{MemoryRegion, Registry, RegistryError};
-use probe_rs::probe::list::{Accessibility::PermissionDenied, Lister};
+use probe_rs::probe::list::{Accessibility::PermissionDenied, Lister, ProbeListItem};
 use probe_rs::rtt::{self, Rtt};
 use probe_rs::{Core, Error, MemoryInterface, Permissions, Session};
 use regex_lite::Regex;
@@ -40,6 +40,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const FAST_KHZ: [u32; 2] = [4000, 2000];
 /// The fallback clock, which every probe takes; ST-Link V3 keeps the last clock set, so it's set explicitly.
 const SAFE_KHZ: u32 = 400;
+/// How long the picker and `scat list` wait for the probes to find their RTT control blocks.
+const PROBE_TIME: Duration = Duration::from_secs(2);
 /// Stands in for a port path in the session (status line, log file name).
 pub const PATH: &str = "rtt";
 
@@ -57,12 +59,20 @@ pub struct RttTransport {
     chip: Option<String>,
     under_reset: bool,
     speed: Option<u32>,
+    /// Retry at SAFE_KHZ when attaching fails.
+    fallback: bool,
     poll: Duration,
     description: String,
 }
 
 impl RttTransport {
     pub fn open(selector: Option<&str>, args: &Args) -> Result<Self> {
+        let mut transport = Self::new(selector, args)?;
+        transport.attach()?;
+        Ok(transport)
+    }
+
+    fn new(selector: Option<&str>, args: &Args) -> Result<Self> {
         let elf_block = match &args.elf {
             Some(path) => {
                 let elf =
@@ -74,7 +84,7 @@ impl RttTransport {
             }
             None => None,
         };
-        let mut transport = Self {
+        Ok(Self {
             session: None,
             rtt: None,
             elf_block,
@@ -86,11 +96,10 @@ impl RttTransport {
             chip: args.chip.clone().or_else(project_chip),
             under_reset: args.connect_under_reset,
             speed: args.speed,
+            fallback: true,
             poll: args.rtt_poll,
             description: String::new(),
-        };
-        transport.attach()?;
-        Ok(transport)
+        })
     }
 
     fn attach(&mut self) -> Result<()> {
@@ -136,16 +145,24 @@ impl RttTransport {
         };
         let attached = match attach(true)? {
             // Long or noisy wires may work only at a low clock.
-            Err(e) if self.speed.is_none() && !matches!(e, Error::ChipNotFound(_)) => {
+            Err(e)
+                if self.fallback
+                    && self.speed.is_none()
+                    && !matches!(e, Error::ChipNotFound(_)) =>
+            {
                 attach(false)?
             }
             attached => attached,
         };
-        let mut session = attached.map_err(|e| match e {
-            Error::ChipNotFound(RegistryError::ChipAutodetectFailed) => {
-                anyhow!("{e}\nname the chip with --chip NAME; 'scat chips FILTER' lists the names")
-            }
-            e => anyhow!("cannot attach to the target: {e}"),
+        // As the cause, so `targets` can tell an unknown chip from a missing target.
+        let mut session = attached.map_err(|e| {
+            let context = match e {
+                Error::ChipNotFound(RegistryError::ChipAutodetectFailed) => {
+                    "name the chip with --chip NAME; 'scat chips FILTER' lists the names"
+                }
+                _ => "cannot attach to the target",
+            };
+            anyhow::Error::new(e).context(context)
         })?;
         // Attaching under reset leaves ARM cores halted at the reset vector.
         if self.under_reset {
@@ -156,11 +173,24 @@ impl RttTransport {
         }
         match self.elf_block {
             // A wrong --elf fails here, not as a disconnect; a block not set up yet is waited for.
-            Some(address) => match Rtt::attach_at(&mut session.core(0)?, address) {
-                Ok(rtt) => self.rtt = Some(rtt),
-                Err(rtt::Error::ControlBlockNotFound) => {}
-                Err(e) => bail!("no RTT control block at {address:#x} from --elf: {e}"),
-            },
+            // As the cause, so `targets` counts it as no block.
+            Some(address) => {
+                let mut core = session.core(0)?;
+                let found = if ram(&core).iter().any(|range| range.contains(&address)) {
+                    Rtt::attach_at(&mut core, address)
+                } else {
+                    // A register outside RAM may change when read.
+                    Err(rtt::Error::ControlBlockNotFound).context(format!(
+                        "{address:#x} from --elf is outside the target's RAM"
+                    ))?
+                };
+                match found {
+                    Ok(rtt) => self.rtt = Some(rtt),
+                    Err(rtt::Error::ControlBlockNotFound) => {}
+                    Err(e) => Err(e)
+                        .context(format!("no RTT control block at {address:#x} from --elf"))?,
+                }
+            }
             // An address outside RAM, from another chip's build, may be a register that reading changes.
             None => {
                 let ram = ram(&session.core(0)?);
@@ -220,6 +250,89 @@ fn project_blocks() -> Vec<u64> {
         .collect();
     builds.sort_unstable();
     builds.into_iter().map(|(_, address)| address).collect()
+}
+
+/// The target's name if the probe's target has an RTT control block, else why not.
+pub type Target = Result<String, &'static str>;
+
+/// The probe's serial number, else its name.
+fn selector(probe: &ProbeListItem) -> &str {
+    let info = &probe.info;
+    info.serial_number.as_deref().unwrap_or(&info.identifier)
+}
+
+/// The endpoint that opens `probe`.
+pub fn endpoint(probe: &ProbeListItem) -> String {
+    format!("{PATH}:{}", selector(probe))
+}
+
+/// Tries all probes at once, without resetting targets or reading their RTT channels.
+/// Detaching halts each core for a moment: probe-rs clears breakpoints on every detach.
+pub fn targets(probes: &[ProbeListItem], args: &Args) -> Result<Vec<Target>> {
+    if args.no_rtt_discovery {
+        return Ok(Vec::new());
+    }
+    // A bad --elf fails here, not as a missing block on every probe.
+    RttTransport::new(None, args)?;
+    let deadline = Instant::now() + PROBE_TIME;
+    Ok(std::thread::scope(|scope| {
+        let threads: Vec<_> = probes
+            .iter()
+            .map(|probe| {
+                // A selector that matches several probes would open any of them.
+                let unique = discover::find_probe(probes.to_vec(), Some(selector(probe)))
+                    .is_ok_and(|found| found.info == probe.info);
+                scope.spawn(move || {
+                    if unique {
+                        target(probe, args, deadline)
+                    } else {
+                        Err("no unique name")
+                    }
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap_or(Err("probe-rs failed")))
+            .collect()
+    }))
+}
+
+fn target(probe: &ProbeListItem, args: &Args, deadline: Instant) -> Target {
+    if probe.accessibility == PermissionDenied {
+        return Err("no access");
+    }
+    let mut transport = RttTransport::new(Some(selector(probe)), args).map_err(|_| "bad --elf")?;
+    transport.under_reset = false;
+    // Slow and rarely needed: the picker would wait for it on every probe without a target.
+    transport.fallback = false;
+    // --chip or the project's chip may be another board's: it's used only if detection fails.
+    let chip = transport.chip.take();
+    let mut attached = transport.attach();
+    if let (Err(e), Some(_)) = (&attached, &chip) {
+        if matches!(e.downcast_ref::<Error>(), Some(Error::ChipNotFound(_))) {
+            transport.chip = chip;
+            attached = transport.attach();
+        }
+    }
+    if let Err(e) = attached {
+        return Err(
+            match (e.downcast_ref::<Error>(), e.downcast_ref::<rtt::Error>()) {
+                (Some(Error::ChipNotFound(_)), _) => "unknown chip",
+                (Some(_), _) => "no target",
+                (_, Some(_)) => "no RTT block",
+                _ => "cannot open",
+            },
+        );
+    }
+    // One look at each candidate: `next_attach` is set once all of them were tried.
+    while transport.rtt.is_none() && transport.next_attach.is_none() && Instant::now() < deadline {
+        transport.seek().map_err(|_| "no target")?;
+    }
+    match (&transport.rtt, &transport.session) {
+        (Some(_), Some(session)) => Ok(session.target().name.clone()),
+        _ => Err("no RTT block"),
+    }
 }
 
 /// `--chip X` in a `runner = ...` line, string or array form.
@@ -312,13 +425,17 @@ pub fn chips(filter: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-impl Transport for RttTransport {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "probe disconnected"))?;
-        let mut core = session.core(0).map_err(io::Error::other)?;
+fn core(session: &mut Option<Session>) -> io::Result<Core<'_>> {
+    let session = session
+        .as_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "probe disconnected"))?;
+    session.core(0).map_err(io::Error::other)
+}
+
+impl RttTransport {
+    /// Takes a step looking for the control block, or for other blocks once it's found.
+    fn seek(&mut self) -> io::Result<()> {
+        let mut core = core(&mut self.session)?;
         // The firmware may not have set up the control block yet: wait for it.
         if self.rtt.is_none()
             && self.scan.is_none()
@@ -364,6 +481,14 @@ impl Transport for RttTransport {
                 self.next_attach = Some(Instant::now() + ATTACH_INTERVAL);
             }
         }
+        Ok(())
+    }
+}
+
+impl Transport for RttTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.seek()?;
+        let mut core = core(&mut self.session)?;
         let n = match self.rtt.as_mut().and_then(|rtt| rtt.up_channel(0)) {
             Some(channel) => channel.read(&mut core, buf).map_err(io::Error::other)?,
             None => 0,
@@ -375,15 +500,11 @@ impl Transport for RttTransport {
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "probe disconnected"))?;
+        let mut core = core(&mut self.session)?;
         // Without a down channel input is dropped: an error would read as a lost device.
         let Some(channel) = self.rtt.as_mut().and_then(|rtt| rtt.down_channel(0)) else {
             return Ok(());
         };
-        let mut core = session.core(0).map_err(io::Error::other)?;
         let deadline = Instant::now() + WRITE_TIMEOUT;
         let mut rest = data;
         // Firmware that never reads its down channel isn't a lost device: drop the rest.

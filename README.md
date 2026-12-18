@@ -52,9 +52,9 @@ To build with Rust on Linux, install `pkg-config` and `libudev-dev` (Debian/Ubun
 ## Usage
 
 ```bash
-scat                         # pick a port
-scat --match 303a:1001       # match a VID:PID, serial, product or manufacturer
-scat list                    # list serial ports and debug probes
+scat                         # pick a serial port or RTT target; connects if there is one
+scat --match 303a:1001       # match a VID:PID, serial, product or manufacturer; then debug probes
+scat list                    # list serial ports and debug probes, with RTT targets or why not
 scat list --json             # the same as JSON; probes have "type": "probe"
 scat chips nrf54             # chip names for --chip
 scat /dev/ttyACM0            # connect at 115200 8N1
@@ -73,6 +73,8 @@ scat --help
 ```
 
 Without `--chip`, scat takes the chip from the `probe-rs run --chip` runner in `.cargo/config.toml` or from `Embed.toml`, else lets probe-rs detect it.
+
+With no port given, scat attaches to each debug probe for a moment, without resetting the target, and offers the ones whose firmware has an RTT control block next to that board's serial ports; `scat list` shows why the others aren't offered. Letting go of a probe halts its target's cores for a moment, as probe-rs clears breakpoints: for firmware that can't take that (a BLE stack, say), pass `--no-rtt-discovery`.
 
 `--status` keeps the bottom row with a scroll region, so output still reaches scrollback. It is off in tmux and screen, which keep history only for full-screen scrolling. Some terminals, such as Rex, push the screen into scrollback when a pane with a status line gets shorter, so shrinking a mostly empty pane can move its content and blank lines there.
 

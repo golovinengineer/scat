@@ -20,6 +20,10 @@ use serde_json::{json, Value};
 use serialport::{SerialPortInfo, SerialPortType, UsbPortInfo};
 use std::io::{IsTerminal, Write};
 
+use crate::cli::Args;
+#[cfg(feature = "rtt")]
+use crate::transport::rtt;
+
 /// Available ports without the ones macOS always has and the /dev/tty.* twins of /dev/cu.*.
 pub fn ports() -> Result<Vec<SerialPortInfo>> {
     let mut ports = serialport::available_ports()?;
@@ -80,8 +84,38 @@ fn find_in(ports: Vec<SerialPortInfo>, text: &str) -> Result<String> {
     }
 }
 
+/// A serial port first: probes share VID:PID and serial number with their own ports.
 pub fn find(text: &str) -> Result<String> {
-    find_in(ports()?, text)
+    let ports = ports()?;
+    #[cfg(feature = "rtt")]
+    if !ports.iter().any(|port| match &port.port_type {
+        SerialPortType::UsbPort(usb) => matches(usb, text),
+        _ => false,
+    }) {
+        let probes: Vec<_> = Lister::new()
+            .list_all_with_access()
+            .into_iter()
+            .filter(|probe| probe_matches(probe, text))
+            .collect();
+        if !probes.is_empty() {
+            return find_probe(probes, None).map(|probe| rtt::endpoint(&probe));
+        }
+    }
+    find_in(ports, text)
+}
+
+#[cfg(feature = "rtt")]
+fn probe_matches(probe: &ProbeListItem, text: &str) -> bool {
+    let info = &probe.info;
+    let usb = UsbPortInfo {
+        vid: info.vendor_id,
+        pid: info.product_id,
+        serial_number: info.serial_number.clone(),
+        manufacturer: None,
+        product: Some(info.identifier.clone()),
+        interface: None,
+    };
+    matches(&usb, text)
 }
 
 /// The probe `selector` picks, by the same rules as `--match`, or the only one.
@@ -92,18 +126,7 @@ pub fn find_probe(probes: Vec<ProbeListItem>, selector: Option<&str>) -> Result<
     }
     let mut matching = probes;
     if let Some(text) = selector {
-        matching.retain(|probe| {
-            let info = &probe.info;
-            let usb = UsbPortInfo {
-                vid: info.vendor_id,
-                pid: info.product_id,
-                serial_number: info.serial_number.clone(),
-                manufacturer: None,
-                product: Some(info.identifier.clone()),
-                interface: None,
-            };
-            matches(&usb, text)
-        });
+        matching.retain(|probe| probe_matches(probe, text));
     }
     match (matching.len(), selector) {
         (1, _) => Ok(matching.remove(0)),
@@ -112,16 +135,16 @@ pub fn find_probe(probes: Vec<ProbeListItem>, selector: Option<&str>) -> Result<
         }
         (_, Some(text)) => bail!(
             "'{text}' matches more than one probe:\n{}",
-            probe_table(&matching)
+            probe_table(&matching, &[])
         ),
         _ => bail!(
             "more than one debug probe found: choose one with rtt:PROBE\n{}",
-            probe_table(&matching)
+            probe_table(&matching, &[])
         ),
     }
 }
 
-pub fn pick() -> Result<Option<String>> {
+pub fn pick(args: &Args) -> Result<Option<String>> {
     if !std::io::stdin().is_terminal()
         || !std::io::stdout().is_terminal()
         || !std::io::stderr().is_terminal()
@@ -132,32 +155,99 @@ pub fn pick() -> Result<Option<String>> {
     }
 
     let ports = ports()?;
-    match ports.as_slice() {
+    #[cfg(not(feature = "rtt"))]
+    let targets = Vec::new();
+    #[cfg(feature = "rtt")]
+    let targets = {
+        const LOOKING: &str = "looking for RTT on the debug probes...";
+        let probes = Lister::new().list_all_with_access();
+        if !probes.is_empty() && !args.no_rtt_discovery {
+            eprint!("{LOOKING}\r");
+        }
+        let targets = rtt::targets(&probes, args)?;
+        eprint!("{:1$}\r", "", LOOKING.len());
+        probes
+            .iter()
+            .zip(targets)
+            .filter_map(|(probe, target)| {
+                let label = format!(
+                    "{}, RTT {}",
+                    cell(Some(&probe.info.identifier)),
+                    target.ok()?
+                );
+                Some((
+                    probe.info.serial_number.clone(),
+                    (rtt::endpoint(probe), label),
+                ))
+            })
+            .collect()
+    };
+    #[cfg(not(feature = "rtt"))]
+    let _ = args;
+    let endpoints = endpoints(&ports, targets);
+    match endpoints.as_slice() {
+        [] if cfg!(feature = "rtt") => bail!("no serial ports or RTT targets found"),
         [] => bail!("no serial ports found"),
-        [port] => return Ok(Some(port.port_name.clone())),
+        [(endpoint, _)] => return Ok(Some(endpoint.clone())),
         _ => {}
     }
 
-    let width = ports
+    let width = endpoints
         .iter()
-        .map(|port| port.port_name.chars().count())
+        .map(|(endpoint, _)| endpoint.chars().count())
         .max()
         .unwrap_or(0);
-    let options: Vec<_> = ports
+    let options: Vec<_> = endpoints
         .iter()
-        .map(|port| {
-            let description = match &port.port_type {
-                SerialPortType::UsbPort(usb) => cell(board(usb).or(usb.product.as_deref())),
-                _ => "-".to_owned(),
-            };
-            format!("{:<width$}  {description}", port.port_name)
-        })
+        .map(|(endpoint, label)| format!("{endpoint:<width$}  {label}"))
         .collect();
-    match Select::new("Port:", options).raw_prompt() {
-        Ok(answer) => Ok(Some(ports[answer.index].port_name.clone())),
+    match Select::new("Connect to:", options).raw_prompt() {
+        Ok(answer) => Ok(Some(endpoints[answer.index].0.clone())),
         Err(InquireError::OperationCanceled | InquireError::OperationInterrupted) => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+fn usb_serial(port: &SerialPortInfo) -> Option<&str> {
+    match &port.port_type {
+        SerialPortType::UsbPort(usb) => usb.serial_number.as_deref(),
+        _ => None,
+    }
+}
+
+/// Windows reports serial numbers in upper case.
+fn same_serial(a: Option<&str>, b: Option<&str>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Endpoints and their labels: the ports, each probe's RTT target after its board's
+/// last port (same USB serial number), the other targets at the end.
+fn endpoints(
+    ports: &[SerialPortInfo],
+    mut targets: Vec<(Option<String>, (String, String))>,
+) -> Vec<(String, String)> {
+    let mut endpoints = Vec::new();
+    for (index, port) in ports.iter().enumerate() {
+        let label = match &port.port_type {
+            SerialPortType::UsbPort(usb) => cell(board(usb).or(usb.product.as_deref())),
+            _ => "-".to_owned(),
+        };
+        endpoints.push((port.port_name.clone(), label));
+        let serial = usb_serial(port);
+        if serial.is_some()
+            && !ports[index + 1..]
+                .iter()
+                .any(|next| same_serial(usb_serial(next), serial))
+        {
+            endpoints.extend(
+                targets
+                    .extract_if(.., |(target, _)| same_serial(target.as_deref(), serial))
+                    .map(|(_, endpoint)| endpoint),
+            );
+        }
+    }
+    endpoints.extend(targets.into_iter().map(|(_, endpoint)| endpoint));
+    endpoints
 }
 
 /// By name, with COM3 before COM10.
@@ -206,16 +296,25 @@ pub fn board(usb: &UsbPortInfo) -> Option<&'static str> {
     })
 }
 
-pub fn list(json: bool) -> Result<()> {
+pub fn list(json: bool, args: &Args) -> Result<()> {
     let ports = ports()?;
+    #[cfg(not(feature = "rtt"))]
+    let _ = args;
     #[cfg(feature = "rtt")]
     let probes = Lister::new().list_all_with_access();
+    #[cfg(feature = "rtt")]
+    let targets = rtt::targets(&probes, args)?;
     let mut output = if json {
         let devices: Vec<_> = ports.iter().map(to_json).collect();
         #[cfg(feature = "rtt")]
         let devices = devices
             .into_iter()
-            .chain(probes.iter().map(probe_to_json))
+            .chain(
+                probes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, probe)| probe_to_json(probe, targets.get(index))),
+            )
             .collect::<Vec<_>>();
         serde_json::to_string_pretty(&devices)?
     } else {
@@ -228,7 +327,7 @@ pub fn list(json: bool) -> Result<()> {
         let output = if probes.is_empty() {
             output
         } else {
-            format!("{output}\n\n{}", probe_table(&probes))
+            format!("{output}\n\n{}", probe_table(&probes, &targets))
         };
         output
     };
@@ -290,7 +389,7 @@ fn table(ports: &[SerialPortInfo]) -> String {
 }
 
 #[cfg(feature = "rtt")]
-fn probe_to_json(probe: &ProbeListItem) -> Value {
+fn probe_to_json(probe: &ProbeListItem, target: Option<&rtt::Target>) -> Value {
     let info = &probe.info;
     json!({
         "path": null,
@@ -302,23 +401,29 @@ fn probe_to_json(probe: &ProbeListItem) -> Value {
         "product": info.identifier,
         "board": null,
         "accessible": probe.accessibility != PermissionDenied,
+        "endpoint": target.is_some_and(Result::is_ok).then(|| rtt::endpoint(probe)),
+        "target": target.and_then(|target| target.as_ref().ok()),
+        "unavailable": target.and_then(|target| target.as_ref().err()),
     })
 }
 
+/// Probes with their RTT targets, or why there's none, as far as `targets` tells.
 #[cfg(feature = "rtt")]
-fn probe_table(probes: &[ProbeListItem]) -> String {
-    let mut rows = vec![["PROBE", "VID:PID", "SERIAL"].map(str::to_owned)];
-    rows.extend(probes.iter().map(|probe| {
+fn probe_table(probes: &[ProbeListItem], targets: &[rtt::Target]) -> String {
+    let mut rows = vec![["PROBE", "VID:PID", "SERIAL", "RTT"].map(str::to_owned)];
+    rows.extend(probes.iter().enumerate().map(|(index, probe)| {
         let info = &probe.info;
-        let suffix = if probe.accessibility == PermissionDenied {
-            " (no access)"
-        } else {
-            ""
+        let status = match targets.get(index) {
+            Some(Ok(target)) => format!("{} ({target})", rtt::endpoint(probe)),
+            Some(Err(reason)) => format!("- ({reason})"),
+            None if probe.accessibility == PermissionDenied => "- (no access)".to_owned(),
+            None => "-".to_owned(),
         };
         [
-            cell(Some(&info.identifier)) + suffix,
+            cell(Some(&info.identifier)),
             format!("{:04x}:{:04x}", info.vendor_id, info.product_id),
             cell(info.serial_number.as_deref()),
+            status,
         ]
     }));
     align(&rows)
@@ -454,6 +559,46 @@ mod tests {
         assert!(error(find_probe(probes(), Some("0483:374b")))
             .starts_with("'0483:374b' matches more than one probe:\nPROBE"));
         assert!(error(find_probe(probes(), None)).starts_with("more than one debug probe found"));
+    }
+
+    #[test]
+    fn puts_targets_after_their_boards_ports() {
+        let board = |name: &str, serial: &str| {
+            let mut usb = usb(0x1366, 0x1059, None);
+            usb.serial_number = Some(serial.to_owned());
+            port(name, usb)
+        };
+        let ports = [
+            board("/dev/made-up-1", "MadeUpA"),
+            board("/dev/made-up-2", "MadeUpB"),
+            board("/dev/made-up-3", "MadeUpA"),
+        ];
+        let target = |serial: Option<&str>, endpoint: &str| {
+            (
+                serial.map(str::to_owned),
+                (endpoint.to_owned(), String::new()),
+            )
+        };
+        let order: Vec<_> = endpoints(
+            &ports,
+            vec![
+                target(None, "rtt:Loose"),
+                target(Some("MadeUpA"), "rtt:MadeUpA"),
+            ],
+        )
+        .into_iter()
+        .map(|(endpoint, _)| endpoint)
+        .collect();
+        assert_eq!(
+            order,
+            [
+                "/dev/made-up-1",
+                "/dev/made-up-2",
+                "/dev/made-up-3",
+                "rtt:MadeUpA",
+                "rtt:Loose"
+            ]
+        );
     }
 
     #[test]
