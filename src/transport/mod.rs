@@ -33,6 +33,20 @@ pub trait Transport: Send {
     fn notice(&mut self) -> Option<String> {
         None
     }
+    /// Shows up channel n.
+    fn select_channel(&mut self, _n: usize) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no channels on this transport",
+        ))
+    }
+    /// Queues a notice per channel.
+    fn list_channels(&mut self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no channels on this transport",
+        ))
+    }
     /// VID:PID of the USB device behind the transport.
     fn usb_id(&self) -> Option<(u16, u16)> {
         None

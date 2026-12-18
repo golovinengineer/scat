@@ -38,6 +38,7 @@ enum Command {
     Log,
     Echo,
     Stats,
+    Channels,
     Dtr,
     Rts,
     Break,
@@ -51,6 +52,8 @@ enum Out {
     Dtr(bool),
     Rts(bool),
     Break(bool),
+    Channel(usize),
+    Channels,
     Wait(Duration),
 }
 
@@ -69,6 +72,7 @@ const COMMANDS: &[(u8, Command, &str)] = &[
     (b't', Command::Timestamp, "cycle timestamps"),
     (b'l', Command::Log, "toggle logging"),
     (b's', Command::Stats, "show RX/TX bytes and uptime"),
+    (b'i', Command::Channels, "list RTT channels"),
     (b'd', Command::Dtr, "toggle DTR"),
     (b'r', Command::Rts, "toggle RTS"),
     (b'b', Command::Break, "send a break"),
@@ -164,6 +168,16 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 .try_iter()
                 .try_for_each(|out| match out {
                     Out::Data(data) => transport.write(&data),
+                    out @ (Out::Channel(_) | Out::Channels) => {
+                        let result = match out {
+                            Out::Channel(n) => transport.select_channel(n),
+                            _ => transport.list_channels(),
+                        };
+                        if let Err(error) = result {
+                            let _ = io_tx.send(Event::Notice(error.to_string()));
+                        }
+                        Ok(())
+                    }
                     Out::Wait(duration) => {
                         thread::sleep(duration);
                         Ok(())
@@ -174,7 +188,9 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                 Out::Dtr(on) => controls.set_dtr(on),
                                 Out::Rts(on) => controls.set_rts(on),
                                 Out::Break(on) => controls.set_break(on),
-                                Out::Data(_) | Out::Wait(_) => unreachable!(),
+                                Out::Data(_) | Out::Channel(_) | Out::Channels | Out::Wait(_) => {
+                                    unreachable!()
+                                }
                             },
                             None => Err(io::Error::new(
                                 io::ErrorKind::Unsupported,
@@ -188,7 +204,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     }
                 })
                 .and_then(|()| transport.read(&mut buf));
-            if let Some(msg) = transport.notice() {
+            while let Some(msg) = transport.notice() {
                 let _ = io_tx.send(Event::Notice(msg));
             }
             let event = match result {
@@ -455,6 +471,10 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     }
                 } else {
                     prefix = false;
+                    if let [digit @ b'0'..=b'9'] = data.as_slice() {
+                        let _ = out_tx.send(Out::Channel(usize::from(digit - b'0')));
+                        continue;
+                    }
                     let Some((_, command, _)) = COMMANDS.iter().find(|(key, _, _)| data == [*key])
                     else {
                         continue;
@@ -474,6 +494,11 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                     &format!("Ctrl-T {key_name:<6}  {desc}"),
                                 )?;
                             }
+                            notice(
+                                &mut stdout,
+                                line_start,
+                                "Ctrl-T 0-9     show RTT up channel 0-9",
+                            )?;
                         }
                         Command::Clear => {
                             // `replay` redraws the line with the waiting output in it.
@@ -563,6 +588,9 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                     "local echo: off"
                                 },
                             )?;
+                        }
+                        Command::Channels => {
+                            let _ = out_tx.send(Out::Channels);
                         }
                         Command::Stats => {
                             let s = started.elapsed().as_secs();
