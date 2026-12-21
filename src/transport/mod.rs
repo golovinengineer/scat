@@ -33,8 +33,8 @@ pub trait Transport: Send {
     fn notice(&mut self) -> Option<String> {
         None
     }
-    /// Shows up channel n.
-    fn select_channel(&mut self, _n: usize) -> io::Result<()> {
+    /// Shows one up channel, or all of them merged for None.
+    fn select_channel(&mut self, _channel: Option<usize>) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no channels on this transport",

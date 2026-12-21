@@ -39,6 +39,7 @@ enum Command {
     Echo,
     Stats,
     Channels,
+    AllChannels,
     Dtr,
     Rts,
     Break,
@@ -52,7 +53,8 @@ enum Out {
     Dtr(bool),
     Rts(bool),
     Break(bool),
-    Channel(usize),
+    /// None shows all channels.
+    Channel(Option<usize>),
     Channels,
     Wait(Duration),
 }
@@ -73,6 +75,11 @@ const COMMANDS: &[(u8, Command, &str)] = &[
     (b'l', Command::Log, "toggle logging"),
     (b's', Command::Stats, "show RX/TX bytes and uptime"),
     (b'i', Command::Channels, "list RTT channels"),
+    (
+        b'a',
+        Command::AllChannels,
+        "show all RTT up channels merged",
+    ),
     (b'd', Command::Dtr, "toggle DTR"),
     (b'r', Command::Rts, "toggle RTS"),
     (b'b', Command::Break, "send a break"),
@@ -472,7 +479,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 } else {
                     prefix = false;
                     if let [digit @ b'0'..=b'9'] = data.as_slice() {
-                        let _ = out_tx.send(Out::Channel(usize::from(digit - b'0')));
+                        let _ = out_tx.send(Out::Channel(Some(usize::from(digit - b'0'))));
                         continue;
                     }
                     let Some((_, command, _)) = COMMANDS.iter().find(|(key, _, _)| data == [*key])
@@ -591,6 +598,9 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                         }
                         Command::Channels => {
                             let _ = out_tx.send(Out::Channels);
+                        }
+                        Command::AllChannels => {
+                            let _ = out_tx.send(Out::Channel(None));
                         }
                         Command::Stats => {
                             let s = started.elapsed().as_secs();

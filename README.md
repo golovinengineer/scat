@@ -69,7 +69,7 @@ scat /dev/ttyUSB0 --reset esp32-reset --reset-on-connect  # reset an ESP32 on co
 echo help | scat /dev/ttyACM0 --timeout 2s  # send, print the answer, exit
 scat rtt --elf target/thumbv7em-none-eabihf/debug/app  # RTT through the only debug probe
 scat rtt:0483:374b --chip STM32F411RETx  # RTT through the probe matching 0483:374b, scanning RAM
-scat rtt --channel all  # merge all RTT up channels, [name] on each line
+scat rtt --channel all  # merge all RTT up channels, each line starting with its [channel name]
 scat --help
 ```
 
@@ -93,6 +93,7 @@ In a session, press `Ctrl-T`, then:
 | `s` | show RX/TX bytes and uptime |
 | `i` | list RTT channels |
 | `0`–`9` | show RTT up channel 0–9 |
+| `a` | show all RTT up channels merged, as `--channel all` |
 | `d` | toggle DTR |
 | `r` | toggle RTS |
 | `b` | send a break |

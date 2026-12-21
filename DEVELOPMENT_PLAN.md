@@ -207,7 +207,7 @@ in the same picker and opens with the same terminal options.
       Probes without a known chip, target or RTT block stay out of the
       picker; `scat list` shows them with the reason. An explicit port
       never touches the probes.
-- [x] **Multiple channels**: `--channel N|all`, `Ctrl-T 0-9` to switch,
+- [x] **Multiple channels**: `--channel N|all`, `Ctrl-T 0-9` and `Ctrl-T a` to switch,
       `Ctrl-T i` to list channels, and channel lists on attach; merged output
       has `[name]` prefixes.
 - [ ] **Reconnect after target reset**: detect a lost or reinitialised

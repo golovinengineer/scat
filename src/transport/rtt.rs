@@ -505,7 +505,7 @@ fn tag(out: &mut Vec<u8>, open: &mut Option<usize>, channel: usize, name: &str, 
     for line in data.split_inclusive(|&b| b == b'\n') {
         if *open != Some(channel) {
             if open.is_some() {
-                out.push(b'\n');
+                out.extend_from_slice(b"\r\n");
             }
             out.extend_from_slice(format!("[{name}] ").as_bytes());
         }
@@ -584,11 +584,18 @@ impl Transport for RttTransport {
         let mut core = core(&mut self.session)?;
         let n = match (self.channel, &mut self.rtt) {
             (_, None) => 0,
-            (Channel::One(n), Some(rtt)) => match up(rtt, n) {
-                Some(up) => up.read(&mut core, buf).map_err(io::Error::other)?,
+            // Merged output left from before a switch goes first.
+            (Channel::One(n), Some(rtt)) if self.pending.is_empty() => match up(rtt, n) {
+                Some(up) => {
+                    let read = up.read(&mut core, buf).map_err(io::Error::other)?;
+                    if let Some(last) = buf[..read].last() {
+                        self.open = (*last != b'\n').then_some(n);
+                    }
+                    read
+                }
                 None => 0,
             },
-            (Channel::All, Some(rtt)) => {
+            (_, Some(rtt)) => {
                 // Read on only once the merged output is taken, so it can't grow without bound.
                 if self.pending.is_empty() {
                     for up in rtt.up_channels() {
@@ -642,7 +649,12 @@ impl Transport for RttTransport {
         self.notices.pop_front()
     }
 
-    fn select_channel(&mut self, n: usize) -> io::Result<()> {
+    fn select_channel(&mut self, channel: Option<usize>) -> io::Result<()> {
+        let Some(n) = channel else {
+            self.channel = Channel::All;
+            self.notices.push_back("showing all up channels".into());
+            return Ok(());
+        };
         let name = match &mut self.rtt {
             Some(rtt) => {
                 let up = up(rtt, n).ok_or_else(|| {
@@ -698,7 +710,7 @@ mod tests {
         let mut open = None;
         tag(&mut out, &mut open, 0, "Terminal", b"one");
         tag(&mut out, &mut open, 1, "Log", b"two\n");
-        assert_eq!(out, b"[Terminal] one\n[Log] two\n");
+        assert_eq!(out, b"[Terminal] one\r\n[Log] two\n");
     }
 
     #[test]
