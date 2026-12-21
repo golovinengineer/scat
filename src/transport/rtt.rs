@@ -645,6 +645,10 @@ impl Transport for RttTransport {
         self.poll * 2
     }
 
+    fn bare_lf(&self) -> bool {
+        true
+    }
+
     fn notice(&mut self) -> Option<String> {
         self.notices.pop_front()
     }

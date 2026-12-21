@@ -75,6 +75,8 @@ scat --help
 
 Without `--chip`, scat takes the chip from the `probe-rs run --chip` runner in `.cargo/config.toml` or from `Embed.toml`, else lets probe-rs detect it.
 
+RTT firmware often ends lines with LF alone. On a terminal scat adds the missing CR; logs, files and pipes stay without it.
+
 With no port given, scat attaches to each debug probe for a moment, without resetting the target, and offers the ones whose firmware has an RTT control block next to that board's serial ports; `scat list` shows why the others aren't offered. Letting go of a probe halts its target's cores for a moment, as probe-rs clears breakpoints: for firmware that can't take that (a BLE stack, say), pass `--no-rtt-discovery`.
 
 `--status` keeps the bottom row with a scroll region, so output still reaches scrollback. It is off in tmux and screen, which keep history only for full-screen scrolling. Some terminals, such as Rex, push the screen into scrollback when a pane with a status line gets shorter, so shrinking a mostly empty pane can move its content and blank lines there.

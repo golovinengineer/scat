@@ -195,7 +195,7 @@ pub struct Args {
     #[arg(long, default_value = "cr")]
     pub send_eol: Eol,
 
-    /// Map incoming bytes, comma-separated: icrnl (CR to LF), igncr (drop CR), inlcrnl (LF to CR LF)
+    /// Map incoming bytes, comma-separated: icrnl (CR to LF), igncr (drop CR), inlcrnl (LF without a CR to CR LF)
     #[arg(long, value_delimiter = ',')]
     pub map: Vec<Map>,
 
