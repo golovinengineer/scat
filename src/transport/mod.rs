@@ -29,6 +29,10 @@ pub trait Transport: Send {
     fn reconnect(&mut self) -> anyhow::Result<String>;
     /// Silence from the device that ends a burst, so the burst is drawn as one frame.
     fn quiet(&self) -> Duration;
+    /// Whether devices commonly end lines with a bare LF, which a raw terminal draws as a staircase.
+    fn bare_lf(&self) -> bool {
+        false
+    }
     /// A message for the user, taken once.
     fn notice(&mut self) -> Option<String> {
         None

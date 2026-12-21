@@ -153,6 +153,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         );
     }
     let quiet = transport.quiet();
+    let add_cr = tty && transport.bare_lf();
     let io_tx = tx.clone();
     let no_reconnect = args.no_reconnect;
     let stop = Arc::new(AtomicBool::new(false));
@@ -256,6 +257,8 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         line: Vec::new(),
         extra: Vec::new(),
         tty,
+        add_cr,
+        last: 0,
         pending: Vec::new(),
         since: None,
     };
@@ -283,6 +286,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
     let mut redraw = true;
     let mut drawn = Instant::now();
     let mut text = String::new();
+    let mut last = 0;
     let mut flush_at: Option<Instant> = None;
     let mut lost: Option<io::Error> = None;
     let result = loop {
@@ -356,7 +360,14 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 }
                 last_rx = now;
                 rx_bytes += data.len() as u64;
-                display(decoder.as_mut(), &args.map, hex, &data, &mut text);
+                display(
+                    decoder.as_mut(),
+                    &args.map,
+                    &mut last,
+                    hex,
+                    &data,
+                    &mut text,
+                );
                 render(
                     &mut stdout,
                     &mut text,
@@ -438,7 +449,14 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             }
                         }
                         if echo {
-                            display(decoder.as_mut(), &args.map, hex, &data, &mut text);
+                            display(
+                                decoder.as_mut(),
+                                &args.map,
+                                &mut last,
+                                hex,
+                                &data,
+                                &mut text,
+                            );
                             let now = Instant::now();
                             render(
                                 &mut stdout,
@@ -735,23 +753,34 @@ fn steps(reset: Reset, dtr: bool, rts: bool, usb_jtag: bool) -> Vec<Out> {
     }
 }
 
+/// Adds a CR to each LF without one; `last` is the byte before `data`.
+fn lf_to_crlf(data: &[u8], last: &mut u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for &byte in data {
+        if byte == b'\n' && *last != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(byte);
+        *last = byte;
+    }
+    out
+}
+
 /// Applies the incoming `--map` rules to device bytes (text view only).
-fn map_incoming(map: &[Map], data: &[u8]) -> Vec<u8> {
+fn map_incoming(map: &[Map], data: &[u8], last: &mut u8) -> Vec<u8> {
     let mut mapped = Vec::with_capacity(data.len());
     for &byte in data {
         if byte == b'\r' && map.contains(&Map::Igncr) {
             continue;
         }
-        let byte = if byte == b'\r' && map.contains(&Map::Icrnl) {
+        mapped.push(if byte == b'\r' && map.contains(&Map::Icrnl) {
             b'\n'
         } else {
             byte
-        };
-        if byte == b'\n' && map.contains(&Map::Inlcrnl) {
-            mapped.extend_from_slice(b"\r\n");
-        } else {
-            mapped.push(byte);
-        }
+        });
+    }
+    if map.contains(&Map::Inlcrnl) {
+        mapped = lf_to_crlf(&mapped, last);
     }
     mapped
 }
@@ -781,6 +810,10 @@ struct Screen<'a> {
     /// The decoder's latest preview, drawn after `line`.
     extra: Vec<u8>,
     tty: bool,
+    /// Add the CR a bare LF lacks; not to `text`, which the log also takes.
+    add_cr: bool,
+    /// The last byte rendered.
+    last: u8,
     /// Rendered output not drawn yet: a shell's redraw (erase the prompt, print a log line,
     /// print the prompt) arrives in pieces, and drawn at once it doesn't blink.
     pending: Vec<u8>,
@@ -830,11 +863,18 @@ fn preview(out: &mut Screen, decoder: &dyn Decoder) -> io::Result<()> {
     out.flush()
 }
 
-fn display(decoder: &mut dyn Decoder, map: &[Map], hex: bool, data: &[u8], text: &mut String) {
+fn display(
+    decoder: &mut dyn Decoder,
+    map: &[Map],
+    last: &mut u8,
+    hex: bool,
+    data: &[u8],
+    text: &mut String,
+) {
     if hex || map.is_empty() {
         decoder.decode(data, text);
     } else {
-        decoder.decode(&map_incoming(map, data), text);
+        decoder.decode(&map_incoming(map, data, last), text);
     }
 }
 
@@ -869,6 +909,9 @@ fn render(
     lines.write(&mut shown, text, line_start, now, flush)?;
     if let Some(log) = log {
         log.logged = text.len();
+    }
+    if out.add_cr {
+        shown = lf_to_crlf(&shown, &mut out.last);
     }
     // Only a terminal replays the line; a CR restarts what it shows.
     match shown
@@ -945,11 +988,23 @@ mod tests {
 
     #[test]
     fn maps_incoming_bytes() {
-        assert_eq!(map_incoming(&[], b"a\rb"), b"a\rb");
-        assert_eq!(map_incoming(&[Map::Icrnl], b"a\rb"), b"a\nb");
-        assert_eq!(map_incoming(&[Map::Igncr], b"a\r\nb"), b"a\nb");
-        assert_eq!(map_incoming(&[Map::Inlcrnl], b"a\nb"), b"a\r\nb");
-        assert_eq!(map_incoming(&[Map::Icrnl, Map::Inlcrnl], b"\r"), b"\r\n");
+        for (map, data, expected) in [
+            (&[][..], &b"a\rb"[..], &b"a\rb"[..]),
+            (&[Map::Icrnl], b"a\rb", b"a\nb"),
+            (&[Map::Igncr], b"a\r\nb", b"a\nb"),
+            (&[Map::Inlcrnl], b"a\nb\r\n\n", b"a\r\nb\r\n\r\n"),
+            (&[Map::Icrnl, Map::Inlcrnl], b"\r", b"\r\n"),
+        ] {
+            assert_eq!(map_incoming(map, data, &mut 0), expected);
+        }
+    }
+
+    #[test]
+    fn keeps_crlf_split_between_reads() {
+        let mut last = 0;
+        assert_eq!(lf_to_crlf(b"a\r", &mut last), b"a\r");
+        assert_eq!(lf_to_crlf(b"\nb", &mut last), b"\nb");
+        assert_eq!(lf_to_crlf(b"\n", &mut last), b"\r\n");
     }
 
     #[test]
