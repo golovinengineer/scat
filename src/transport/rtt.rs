@@ -172,6 +172,10 @@ impl RttTransport {
                 Error::ChipNotFound(RegistryError::ChipAutodetectFailed) => {
                     "name the chip with --chip NAME; 'scat chips FILTER' lists the names"
                 }
+                // The nRF54L15's debug port, for one, doesn't answer in reset.
+                _ if self.under_reset && !matches!(e, Error::ChipNotFound(_)) => {
+                    "cannot attach under reset; try --reset-on-connect instead, which resets the target after attaching"
+                }
                 _ => "cannot attach to the target",
             };
             anyhow::Error::new(e).context(context)
