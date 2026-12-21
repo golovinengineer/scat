@@ -45,8 +45,9 @@ pub enum StopBits {
 }
 
 #[cfg(feature = "defmt")]
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Decode {
+    Auto,
     Text,
     Defmt,
 }
@@ -169,9 +170,9 @@ pub struct Args {
     #[arg(long)]
     pub hex: bool,
 
-    /// What the device sends; defmt frames need the firmware's --elf
+    /// What the device sends: text, defmt frames (needs --elf), or auto: defmt on RTT channels named defmt, else text
     #[cfg(feature = "defmt")]
-    #[arg(long, default_value = "text", requires_if("defmt", "elf"))]
+    #[arg(long, default_value = "auto", requires_if("defmt", "elf"))]
     pub decode: Decode,
 
     /// defmt line format: default, oneline or a custom one such as "{t} {L} {s}"; colours in it are ignored
@@ -203,7 +204,7 @@ pub struct Args {
     /// Append the session to this file as plain text (device ANSI escapes removed)
     #[arg(long, value_name = "FILE")]
     pub log: Option<PathBuf>,
-    /// Log the device's bytes unchanged
+    /// Log the device's bytes unchanged; not with --channel all
     #[arg(long, conflicts_with_all = ["log_timestamp", "log_tx"])]
     pub log_raw: bool,
     /// Timestamps in the log; default: follow --timestamp and Ctrl-T t

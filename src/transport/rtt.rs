@@ -15,7 +15,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use probe_rs::config::{MemoryRegion, Registry, RegistryError};
 use probe_rs::probe::list::{Accessibility::PermissionDenied, Lister, ProbeListItem};
-use probe_rs::rtt::{self, DownChannel, Rtt, UpChannel};
+use probe_rs::rtt::{self, ChannelMode, DownChannel, Rtt, UpChannel};
 use probe_rs::{Core, Error, MemoryInterface, Permissions, Session};
 use regex_lite::Regex;
 use std::cmp::Reverse;
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use super::Transport;
+use super::{Source, Transport};
 use crate::cli::{Args, Channel};
 use crate::discover;
 
@@ -60,18 +60,24 @@ pub struct RttTransport {
     reset: bool,
     /// The control block's address from `--elf`; without it RAM is scanned.
     elf_block: Option<u64>,
-    /// Control block addresses in RAM from the project's builds, newest first.
-    project_blocks: Vec<u64>,
+    /// Control block addresses and ELFs from the project's builds, newest first.
+    project_blocks: Vec<(u64, PathBuf)>,
     scan: Option<Scan>,
     next_attach: Option<Instant>,
     notices: VecDeque<String>,
     /// The channels were listed for this control block.
     listed: bool,
     channel: Channel,
-    /// The up channel whose line is unfinished on screen, also after a reconnect.
-    open: Option<usize>,
-    /// Output waiting for `read` to return it.
-    pending: Vec<u8>,
+    /// Input the target hasn't taken yet, and when to drop it.
+    input: Vec<u8>,
+    input_until: Instant,
+    /// Where merged reads go on, so that a busy channel can't hold up the others.
+    next_channel: usize,
+    source: Option<Source>,
+    /// The running firmware's ELF, if known, until `elf` takes it.
+    found_elf: Option<Option<PathBuf>>,
+    /// The defmt channel's own mode, kept over a reconnect to set it back on exit.
+    restore: Option<ChannelMode>,
     selector: Option<String>,
     chip: Option<String>,
     under_reset: bool,
@@ -104,8 +110,12 @@ impl RttTransport {
             notices: VecDeque::new(),
             listed: false,
             channel: args.channel,
-            open: None,
-            pending: Vec::new(),
+            input: Vec::new(),
+            input_until: Instant::now(),
+            next_channel: 0,
+            source: None,
+            found_elf: None,
+            restore: None,
             selector: selector.map(str::to_owned),
             chip: args.chip.clone().or_else(project_chip),
             under_reset: args.connect_under_reset,
@@ -212,7 +222,7 @@ impl RttTransport {
                 let ram = ram(&session.core(0)?);
                 self.project_blocks = project_blocks()
                     .into_iter()
-                    .filter(|address| ram.iter().any(|range| range.contains(address)))
+                    .filter(|(address, _)| ram.iter().any(|range| range.contains(address)))
                     .collect();
             }
         }
@@ -301,7 +311,7 @@ fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> {
 /// Control block addresses in the firmware builds from the current directory up, newest first:
 /// Zephyr's `build/zephyr/zephyr.elf` (or `build/<app>/...` with sysbuild)
 /// and cargo's `target/<triple>/{debug,release}/<bin>`.
-fn project_blocks() -> Vec<u64> {
+fn project_blocks() -> Vec<(u64, PathBuf)> {
     let Ok(current) = std::env::current_dir() else {
         return Vec::new();
     };
@@ -329,11 +339,14 @@ fn project_blocks() -> Vec<u64> {
             let modified = meta.modified().ok()?;
             let elf = std::fs::read(&path).ok()?;
             let address = rtt::find_rtt_control_block_in_raw_file(&elf).ok()??;
-            Some((Reverse(modified), address))
+            Some((Reverse(modified), address, path))
         })
         .collect();
-    builds.sort_unstable();
-    builds.into_iter().map(|(_, address)| address).collect()
+    builds.sort_unstable_by_key(|(modified, _, _)| *modified);
+    builds
+        .into_iter()
+        .map(|(_, address, path)| (address, path))
+        .collect()
 }
 
 /// The target's name if the probe's target has an RTT control block, else why not.
@@ -513,19 +526,39 @@ pub fn chips(filter: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Appends `data` from up channel `channel`, starting each line with `[name] `;
-/// a line another channel left unfinished is ended first.
-fn tag(out: &mut Vec<u8>, open: &mut Option<usize>, channel: usize, name: &str, data: &[u8]) {
-    for line in data.split_inclusive(|&b| b == b'\n') {
-        if *open != Some(channel) {
-            if open.is_some() {
-                out.push(b'\n');
-            }
-            out.extend_from_slice(format!("[{name}] ").as_bytes());
+/// Makes defmt firmware wait when its buffer is full, which otherwise overwrites unread output.
+/// Only while the channel is shown: nothing else empties the buffer.
+fn block(
+    core: &mut Core,
+    rtt: &mut Rtt,
+    shown: Option<Channel>,
+    restore: &mut Option<ChannelMode>,
+) -> Result<(), rtt::Error> {
+    let Some(channel) = rtt
+        .up_channels()
+        .iter_mut()
+        .find(|up| up.name() == Some("defmt"))
+    else {
+        return Ok(());
+    };
+    let shown = shown.is_some_and(|shown| {
+        shown == Channel::All || matches!(shown, Channel::One(n) if n == channel.number())
+    });
+    if shown {
+        let Ok(mode) = channel.mode(core) else {
+            return Ok(());
+        };
+        if mode != ChannelMode::BlockIfFull {
+            *restore = Some(mode);
+            channel.set_mode(core, ChannelMode::BlockIfFull)?;
         }
-        out.extend_from_slice(line);
-        *open = (!line.ends_with(b"\n")).then_some(channel);
+    } else if let Some(mode) = restore.take() {
+        channel.set_mode(core, mode)?;
+        // A write already waiting doesn't look at the mode again: it needs the space.
+        let mut unread = vec![0; channel.buffer_size()];
+        channel.read(core, &mut unread)?;
     }
+    Ok(())
 }
 
 fn core(session: &mut Option<Session>) -> Result<Core<'_>, rtt::Error> {
@@ -556,6 +589,7 @@ impl RttTransport {
         }
         self.scan = None;
         self.listed = false;
+        self.input.clear();
         self.next_attach = self.block.map(|_| Instant::now() + REBOOT_TIME);
     }
 
@@ -587,6 +621,7 @@ impl RttTransport {
                     *rtt = found;
                     self.listed = false;
                 }
+                block(&mut core, rtt, Some(self.channel), &mut self.restore)?;
                 self.next_attach = Some(now + ATTACH_INTERVAL);
             }
         } else {
@@ -617,7 +652,7 @@ impl RttTransport {
                     self.rtt = self
                         .project_blocks
                         .iter()
-                        .find_map(|&address| Rtt::attach_at(&mut core, address).ok());
+                        .find_map(|(address, _)| Rtt::attach_at(&mut core, *address).ok());
                     if self.rtt.is_none() {
                         // Scanning skips read errors, so a lost probe shows only here.
                         core.core_halted()?;
@@ -648,40 +683,65 @@ impl RttTransport {
         Ok(())
     }
 
+    fn set_mode(&mut self, shown: Option<Channel>) -> Result<(), rtt::Error> {
+        match &mut self.rtt {
+            Some(rtt) => block(&mut core(&mut self.session)?, rtt, shown, &mut self.restore),
+            None => Ok(()),
+        }
+    }
+
     fn receive(&mut self, buf: &mut [u8]) -> Result<usize, rtt::Error> {
         self.seek()?;
         if !self.listed && self.rtt.is_some() {
             self.listed = true;
+            let block = self.rtt.as_ref().map(Rtt::ptr);
+            self.found_elf = Some(self.elf.clone().or_else(|| {
+                let mut builds = self.project_blocks.iter();
+                let (_, path) = builds.find(|(address, _)| Some(*address) == block)?;
+                Some(path.clone())
+            }));
+            self.set_mode(Some(self.channel))?;
             self.queue_channels()?;
         }
+        self.transmit()?;
+        self.source = None;
         let mut core = core(&mut self.session)?;
         let n = match (self.channel, &mut self.rtt) {
             (_, None) => 0,
-            // Merged output left from before a switch goes first.
-            (Channel::One(n), Some(rtt)) if self.pending.is_empty() => match up(rtt, n) {
+            (Channel::One(number), Some(rtt)) => match up(rtt, number) {
                 Some(up) => {
                     let read = up.read(&mut core, buf)?;
-                    if let Some(last) = buf[..read].last() {
-                        self.open = (*last != b'\n').then_some(n);
+                    if read > 0 {
+                        self.source = Some(Source {
+                            number,
+                            name: label(up.name(), number),
+                            merged: false,
+                        });
                     }
                     read
                 }
                 None => 0,
             },
-            (_, Some(rtt)) => {
-                // Read on only once the merged output is taken, so it can't grow without bound.
-                if self.pending.is_empty() {
-                    for up in rtt.up_channels() {
-                        let n = up.read(&mut core, buf)?;
+            (Channel::All, Some(rtt)) => {
+                let mut read = 0;
+                let len = rtt.up_channels().len();
+                for offset in 0..len {
+                    let index = (self.next_channel + offset) % len;
+                    let up = &mut rtt.up_channels()[index];
+                    let n = up.read(&mut core, buf)?;
+                    if n > 0 {
                         let number = up.number();
-                        let name = label(up.name(), number);
-                        tag(&mut self.pending, &mut self.open, number, &name, &buf[..n]);
+                        self.source = Some(Source {
+                            number,
+                            name: label(up.name(), number),
+                            merged: true,
+                        });
+                        self.next_channel = (index + 1) % len;
+                        read = n;
+                        break;
                     }
                 }
-                let n = buf.len().min(self.pending.len());
-                buf[..n].copy_from_slice(&self.pending[..n]);
-                self.pending.drain(..n);
-                n
+                read
             }
         };
         if n == 0 && self.scan.is_none() {
@@ -690,21 +750,24 @@ impl RttTransport {
         Ok(n)
     }
 
-    fn transmit(&mut self, data: &[u8]) -> Result<(), rtt::Error> {
+    /// Writes what fits: waiting for more space without reading could block the firmware that makes it.
+    fn transmit(&mut self) -> Result<(), rtt::Error> {
+        if self.input.is_empty() {
+            return Ok(());
+        }
         let mut core = core(&mut self.session)?;
         // Without a down channel input is dropped: an error would read as a lost device.
         let Some(channel) = self.rtt.as_mut().and_then(|rtt| input(rtt, self.channel)) else {
+            self.input.clear();
             return Ok(());
         };
-        let deadline = Instant::now() + WRITE_TIMEOUT;
-        let mut rest = data;
-        // Firmware that never reads its down channel isn't a lost device: drop the rest.
-        while !rest.is_empty() && Instant::now() < deadline {
-            let n = channel.write(&mut core, rest)?;
-            rest = &rest[n..];
-            if n == 0 {
-                sleep(self.poll);
-            }
+        let n = channel.write(&mut core, &self.input)?;
+        self.input.drain(..n);
+        if n > 0 {
+            self.input_until = Instant::now() + WRITE_TIMEOUT;
+        } else if Instant::now() >= self.input_until {
+            // Firmware that never reads its down channel isn't a lost device.
+            self.input.clear();
         }
         Ok(())
     }
@@ -739,8 +802,11 @@ impl Transport for RttTransport {
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        let result = self.transmit(data);
-        self.check(result)
+        if self.input.is_empty() {
+            self.input_until = Instant::now() + WRITE_TIMEOUT;
+        }
+        self.input.extend_from_slice(data);
+        Ok(())
     }
 
     fn reset(&mut self) -> io::Result<()> {
@@ -762,6 +828,14 @@ impl Transport for RttTransport {
         true
     }
 
+    fn source(&self) -> Option<Source> {
+        self.source.clone()
+    }
+
+    fn elf(&mut self) -> Option<Option<PathBuf>> {
+        self.found_elf.take()
+    }
+
     fn notice(&mut self) -> Option<String> {
         self.notices.pop_front()
     }
@@ -770,7 +844,7 @@ impl Transport for RttTransport {
         let Some(n) = channel else {
             self.channel = Channel::All;
             self.notices.push_back("showing all up channels".into());
-            return Ok(());
+            return self.set_mode(Some(self.channel)).map_err(io::Error::other);
         };
         let name = match &mut self.rtt {
             Some(rtt) => {
@@ -781,14 +855,9 @@ impl Transport for RttTransport {
             }
             None => n.to_string(),
         };
-        // End the line another channel left unfinished.
-        if self.open.is_some_and(|open| open != n) {
-            self.pending.push(b'\n');
-            self.open = None;
-        }
         self.channel = Channel::One(n);
         self.notices.push_back(format!("showing up {n}: {name}"));
-        Ok(())
+        self.set_mode(Some(self.channel)).map_err(io::Error::other)
     }
 
     fn list_channels(&mut self) -> io::Result<()> {
@@ -807,6 +876,12 @@ impl Transport for RttTransport {
             self.attach()?;
         }
         Ok(PATH.to_owned())
+    }
+}
+
+impl Drop for RttTransport {
+    fn drop(&mut self) {
+        _ = self.set_mode(None);
     }
 }
 
@@ -830,46 +905,6 @@ mod tests {
             .unwrap_err();
         assert_ne!(error.kind(), io::ErrorKind::ConnectionReset);
         assert!(!transport.reset);
-    }
-
-    #[test]
-    fn tags_complete_channel_lines() {
-        let mut out = Vec::new();
-        let mut open = None;
-        tag(&mut out, &mut open, 0, "Terminal", b"one\n");
-        tag(&mut out, &mut open, 1, "Log", b"two\n");
-        assert_eq!(out, b"[Terminal] one\n[Log] two\n");
-        assert_eq!(open, None);
-    }
-
-    #[test]
-    fn tags_split_line_once() {
-        let mut out = Vec::new();
-        let mut open = None;
-        tag(&mut out, &mut open, 0, "Terminal", b"one");
-        tag(&mut out, &mut open, 0, "Terminal", b" two\n");
-        assert_eq!(out, b"[Terminal] one two\n");
-    }
-
-    #[test]
-    fn tag_interrupt_ends_open_line() {
-        let mut out = Vec::new();
-        let mut open = None;
-        tag(&mut out, &mut open, 0, "Terminal", b"one");
-        tag(&mut out, &mut open, 1, "Log", b"two\n");
-        assert_eq!(out, b"[Terminal] one\n[Log] two\n");
-    }
-
-    #[test]
-    fn switching_channel_ends_open_line() {
-        let args = clap::Parser::parse_from(["scat"]);
-        let mut transport = RttTransport::new(None, &args).unwrap();
-        transport.open = Some(0);
-        transport.select_channel(Some(0)).unwrap();
-        assert_eq!(transport.pending, b"");
-        transport.select_channel(Some(1)).unwrap();
-        transport.select_channel(Some(0)).unwrap();
-        assert_eq!(transport.pending, b"\n");
     }
 
     #[test]

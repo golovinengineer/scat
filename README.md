@@ -19,13 +19,12 @@ Flashing through [probe-rs](https://probe.rs) comes next: see [Planned](#planned
 - Hex view that fills rows as bytes arrive, local echo, line-ending and backspace mapping
 - DTR/RTS control, break, flow control and reset sequences (ESP32 auto-reset included)
 - RTT through a debug probe with probe-rs (`--no-default-features` builds serial only)
-- defmt decoding with the firmware's ELF, coloured by level, optionally with file and line
+- defmt decoding with the firmware's ELF, coloured by level, optionally with file and line; over RTT it turns on by itself, also next to plain-text channels
 - Works in pipes and redirects, with `--timeout` for scripts
 - Clear errors for missing, busy and permission-denied ports
 
 ## Planned
 
-- defmt turned on by itself over RTT, also next to plain-text channels
 - Flash, reset and attach in one step (`cargo run` runner)
 - MCUmgr/SMP image management for MCUboot apps
 
@@ -80,7 +79,9 @@ Without `--chip`, scat takes the chip from the `probe-rs run --chip` runner in `
 
 RTT firmware often ends lines with LF alone. On a terminal scat adds the missing CR; logs, files and pipes stay without it.
 
-`--decode defmt` works on serial ports and on an RTT channel that carries only defmt, not with `--channel all`. `--defmt-format` takes `default`, `oneline` or a [custom format](https://defmt.ferrous-systems.com/custom-log-output), whose colours are ignored: scat colours lines by level. `--defmt-location` adds the file and line, which need `debug = 2` in the firmware's cargo profile. `--map` doesn't apply to defmt.
+scat decodes an RTT channel named `defmt` by itself when `--elf` is given or the project's own build is running; with `--channel all` the other channels stay text. `--decode defmt` decodes everything, on serial ports too, and needs `--elf`; `--decode text` turns decoding off. `--defmt-format` takes `default`, `oneline` or a [custom format](https://defmt.ferrous-systems.com/custom-log-output), whose colours are ignored: scat colours lines by level. `--defmt-location` adds the file and line, which need `debug = 2` in the firmware's cargo profile. `--map` doesn't apply to defmt.
+
+While scat shows a `defmt` channel, it makes the firmware wait when the RTT buffer is full, as messages would be lost otherwise, and sets the channel back on exit. If scat is killed or the probe is unplugged it can't, and the firmware stops at a full buffer whenever scat isn't connected, until the target is reset.
 
 With no port given, scat attaches to each debug probe for a moment, without resetting the target, and offers the ones whose firmware has an RTT control block next to that board's serial ports; `scat list` shows why the others aren't offered. Letting go of a probe halts its target's cores for a moment, as probe-rs clears breakpoints: for firmware that can't take that (a BLE stack, say), pass `--no-rtt-discovery`.
 

@@ -25,11 +25,12 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "defmt")]
 use crate::cli::Decode;
 use crate::cli::{Args, Backspace, Color, Eol, Flow, Map, Reset, Timestamp};
-#[cfg(feature = "defmt")]
-use crate::pipeline::defmt::{Defmt, Firmware};
+use crate::pipeline::channels::Channels;
 use crate::pipeline::lines::Lines;
 use crate::pipeline::log::{strip, Escape, Log};
 use crate::pipeline::text::Text;
+#[cfg(feature = "defmt")]
+use crate::pipeline::Firmware;
 use crate::pipeline::{self, Decoder};
 use crate::term::{key_to_bytes, RawMode, StatusLine};
 use crate::transport::{Transport, TransportEvent};
@@ -102,6 +103,7 @@ enum Event {
     Input(crossterm::event::Event),
     Stdin(Vec<u8>),
     Notice(String),
+    Elf(Option<PathBuf>),
     Quit,
 }
 
@@ -109,27 +111,26 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
     const STATUS_EVERY: Duration = Duration::from_millis(200);
     let started = Instant::now();
     #[cfg(feature = "defmt")]
-    let firmware = match (args.decode, &args.elf) {
-        (Decode::Defmt, Some(elf)) => Some(Firmware::load(
-            elf,
-            &args.defmt_format,
-            args.defmt_location,
-        )?),
-        _ => None,
+    let load = |elf: &Path| -> Result<Option<&'static Firmware>> {
+        let firmware = Firmware::load(elf, &args.defmt_format, args.defmt_location)?;
+        Ok(firmware.map(|firmware| &*Box::leak(Box::new(firmware))))
     };
     #[cfg(feature = "defmt")]
-    let defmt = firmware.is_some();
-    #[cfg(not(feature = "defmt"))]
-    let defmt = false;
-    let new_decoder = |hex| -> Box<dyn Decoder + '_> {
-        #[cfg(feature = "defmt")]
-        if let (false, Some(firmware)) = (hex, &firmware) {
-            return Box::new(Defmt::new(firmware));
+    let mut firmware = match &args.elf {
+        Some(elf) if args.decode != Decode::Text => {
+            let firmware = load(elf)?;
+            if firmware.is_none() && args.decode == Decode::Defmt {
+                anyhow::bail!("{} has no defmt messages", elf.display());
+            }
+            firmware
         }
-        pipeline::decoder(hex)
+        _ => None,
     };
-    // --map would change defmt frames.
-    let map: &[Map] = if defmt { &[] } else { &args.map };
+    #[cfg(not(feature = "defmt"))]
+    let firmware: Option<&'static pipeline::Firmware> = None;
+    #[cfg(feature = "defmt")]
+    let mut last_elf = args.elf.clone();
+    let mut channels = Channels::default();
     let mut hex = args.hex;
     let mut echo = args.echo;
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -171,7 +172,6 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
     } else {
         eprintln!("Connected to {device}. Ctrl-C to quit.");
     }
-    let mut decoder = new_decoder(hex);
     let _raw = tty.then(RawMode::enable).transpose()?;
     let (tx, rx) = mpsc::channel::<Event>();
 
@@ -199,7 +199,10 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         send(&out_tx, reset_steps(dtr, rts), &mut dtr, &mut rts);
     }
     let quiet = transport.quiet();
-    let add_cr = tty && (defmt || transport.bare_lf());
+    #[cfg(feature = "defmt")]
+    let add_cr = tty && (args.decode == Decode::Defmt || transport.bare_lf());
+    #[cfg(not(feature = "defmt"))]
+    let add_cr = tty && transport.bare_lf();
     let io_tx = tx.clone();
     let no_reconnect = args.no_reconnect;
     let stop = Arc::new(AtomicBool::new(false));
@@ -258,9 +261,13 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             while let Some(msg) = transport.notice() {
                 let _ = io_tx.send(Event::Notice(msg));
             }
+            let source = transport.source();
+            if let Some(elf) = transport.elf() {
+                let _ = io_tx.send(Event::Elf(elf));
+            }
             let event = match result {
                 Ok(0) => continue,
-                Ok(n) => TransportEvent::Data(buf[..n].to_vec(), Instant::now()),
+                Ok(n) => TransportEvent::Data(buf[..n].to_vec(), Instant::now(), source),
                 Err(e) => {
                     // The target's boot output soon overflows its RTT buffer.
                     let mut immediate = e.kind() == io::ErrorKind::ConnectionReset;
@@ -357,6 +364,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
     let mut redraw = true;
     let mut drawn = Instant::now();
     let mut text = String::new();
+    let mut elf_asked = false;
     let mut last = 0;
     let mut flush_at: Option<Instant> = None;
     let mut lost: Option<io::Error> = None;
@@ -402,7 +410,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 // At MAX_BATCH mid-burst, a partial line waits for the rest.
                 let idle = Instant::now() >= last_rx + quiet;
                 if idle {
-                    decoder.flush(&mut text);
+                    channels.with(&mut text, |decoder, text| decoder.flush(text));
                 }
                 show(
                     &mut stdout,
@@ -414,7 +422,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                     idle,
                 )?;
                 if tty {
-                    preview(&mut stdout, decoder.as_ref())?;
+                    preview(&mut stdout, &channels)?;
                 }
                 flush_at = (!idle).then(|| last_rx + quiet);
                 redraw |= idle;
@@ -425,13 +433,36 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         redraw |= !matches!(ev, Event::Device(TransportEvent::Data(..)));
 
         match ev {
-            Event::Device(TransportEvent::Data(data, now)) => {
+            Event::Device(TransportEvent::Data(data, now, source)) => {
                 if let Some(log) = &mut log {
                     log.rx(&data)?;
                 }
                 last_rx = now;
                 rx_bytes += data.len() as u64;
-                display(decoder.as_mut(), map, &mut last, hex, &data, &mut text);
+                #[cfg(feature = "defmt")]
+                let defmt = match args.decode {
+                    Decode::Defmt => true,
+                    Decode::Auto => source.as_ref().is_some_and(|source| source.name == "defmt"),
+                    Decode::Text => false,
+                };
+                #[cfg(not(feature = "defmt"))]
+                let defmt = false;
+                if defmt && !hex && firmware.is_none() && !elf_asked {
+                    elf_asked = true;
+                    tell(
+                        &mut stdout,
+                        line_start,
+                        "channel defmt isn't decoded: pass the running firmware's ELF with --elf",
+                    )?;
+                }
+                channels.select(source, &mut text, || {
+                    pipeline::decoder(hex, firmware.filter(|_| defmt))
+                });
+                // --map would change defmt frames.
+                let map: &[Map] = if defmt { &[] } else { &args.map };
+                channels.with(&mut text, |decoder, text| {
+                    display(decoder, map, &mut last, hex, &data, text)
+                });
                 render(
                     &mut stdout,
                     &mut text,
@@ -444,7 +475,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 flush_at = Some(stdout.due(now, quiet));
             }
             Event::Device(TransportEvent::Disconnected(e)) => {
-                decoder.flush(&mut text);
+                channels.with(&mut text, |decoder, text| decoder.flush(text));
                 show(
                     &mut stdout,
                     &mut text,
@@ -468,8 +499,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             Event::Device(TransportEvent::Reconnected(path)) => {
                 lost = None;
                 if !hex {
-                    // Drops a defmt frame that the disconnect cut.
-                    decoder = new_decoder(hex);
+                    channels.clear();
                 }
                 device = format!("{path}{settings}");
                 if let Some(log) = &mut log {
@@ -490,12 +520,25 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 }
                 let _ = out_tx.send(Out::Data(data));
             }
-            Event::Notice(msg) => {
-                if tty {
-                    notice(&mut stdout, line_start, &msg)?;
-                } else {
-                    eprintln!("[scat] {msg}");
+            Event::Notice(msg) => tell(&mut stdout, line_start, &msg)?,
+            Event::Elf(path) => {
+                #[cfg(feature = "defmt")]
+                if args.decode == Decode::Auto && last_elf != path {
+                    firmware = match path.as_deref().map(load).transpose() {
+                        Ok(firmware) => firmware.flatten(),
+                        Err(error) => {
+                            elf_asked = true;
+                            tell(&mut stdout, line_start, &format!("{error:#}"))?;
+                            None
+                        }
+                    };
+                    last_elf = path;
+                    if !hex {
+                        channels.clear();
+                    }
                 }
+                #[cfg(not(feature = "defmt"))]
+                let _ = path;
             }
             Event::Quit => break Ok(()),
             Event::Input(crossterm::event::Event::Key(key)) => {
@@ -517,16 +560,22 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             }
                         }
                         if echo {
-                            // Typed text isn't part of the device's stream, such as a defmt frame.
-                            let mut typed = Text::default();
-                            display(
-                                if hex { decoder.as_mut() } else { &mut typed },
-                                &args.map,
-                                &mut last,
-                                hex,
-                                &data,
-                                &mut text,
-                            );
+                            if hex {
+                                channels.select(None, &mut text, || pipeline::decoder(true, None));
+                                channels.with(&mut text, |decoder, text| {
+                                    display(decoder, &args.map, &mut last, true, &data, text)
+                                });
+                            } else {
+                                // Typed text isn't part of the device's stream, such as a defmt frame.
+                                display(
+                                    &mut Text::default(),
+                                    &args.map,
+                                    &mut last,
+                                    false,
+                                    &data,
+                                    &mut text,
+                                );
+                            }
                             let now = Instant::now();
                             render(
                                 &mut stdout,
@@ -580,7 +629,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             stdout.flush()?;
                         }
                         Command::Hex => {
-                            decoder.finish(&mut text);
+                            channels.with(&mut text, |decoder, text| decoder.finish(text));
                             show(
                                 &mut stdout,
                                 &mut text,
@@ -592,7 +641,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             )?;
                             hex = !hex;
                             lines.hex = hex;
-                            decoder = new_decoder(hex);
+                            channels.clear();
                             notice(
                                 &mut stdout,
                                 line_start,
@@ -665,6 +714,14 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             let _ = out_tx.send(Out::Channels);
                         }
                         Command::AllChannels => {
+                            if args.log_raw {
+                                notice(
+                                    &mut stdout,
+                                    line_start,
+                                    "all channels: not with --log-raw, which can't tell them apart",
+                                )?;
+                                continue;
+                            }
                             let _ = out_tx.send(Out::Channel(None));
                         }
                         Command::Stats => {
@@ -741,7 +798,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             Event::Input(_) => {}
         }
     };
-    decoder.finish(&mut text);
+    channels.with(&mut text, |decoder, text| decoder.finish(text));
     show(
         &mut stdout,
         &mut text,
@@ -932,9 +989,9 @@ impl Write for Screen<'_> {
     }
 }
 
-fn preview(out: &mut Screen, decoder: &dyn Decoder) -> io::Result<()> {
+fn preview(out: &mut Screen, channels: &Channels) -> io::Result<()> {
     let mut extra = String::new();
-    decoder.preview(&mut extra);
+    channels.preview(&mut extra);
     out.write_all(extra.as_bytes())?;
     out.extra = extra.into_bytes();
     out.flush()
@@ -1012,6 +1069,15 @@ fn render(
 
 fn notice(out: &mut Screen, line_start: bool, msg: &str) -> io::Result<()> {
     message(out, line_start, &format!("[scat] {msg}"))
+}
+
+/// A notice that stays out of redirected output.
+fn tell(out: &mut Screen, line_start: bool, msg: &str) -> io::Result<()> {
+    if out.tty {
+        return notice(out, line_start, msg);
+    }
+    eprintln!("[scat] {msg}");
+    Ok(())
 }
 
 fn marker(out: &mut Screen, tty: bool, line_start: bool, msg: &str) -> io::Result<()> {

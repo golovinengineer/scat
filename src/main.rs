@@ -45,6 +45,11 @@ fn run(args: &Args) -> Result<()> {
     if let Some(selector) = rtt_selector(&port) {
         #[cfg(feature = "rtt")]
         {
+            if args.log_raw && args.channel == cli::Channel::All {
+                anyhow::bail!(
+                    "--log-raw can't tell merged channels apart: use --log alone, or --channel N"
+                );
+            }
             let transport = transport::rtt::RttTransport::open(selector, args)?;
             return session::run(Box::new(transport), transport::rtt::PATH, args);
         }
