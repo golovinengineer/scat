@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod channels;
 #[cfg(feature = "defmt")]
 pub mod defmt;
 pub mod hex;
@@ -33,10 +34,21 @@ pub trait Decoder {
     fn preview(&self, _out: &mut String) {}
 }
 
-pub fn decoder(hex: bool) -> Box<dyn Decoder> {
+#[cfg(not(feature = "defmt"))]
+pub type Firmware = std::convert::Infallible;
+#[cfg(feature = "defmt")]
+pub use defmt::Firmware;
+
+pub fn decoder(hex: bool, firmware: Option<&'static Firmware>) -> Box<dyn Decoder> {
     if hex {
         Box::new(hex::Hex::default())
     } else {
+        #[cfg(feature = "defmt")]
+        if let Some(firmware) = firmware {
+            return Box::new(defmt::Defmt::new(firmware));
+        }
+        #[cfg(not(feature = "defmt"))]
+        let _ = firmware;
         Box::new(text::Text::default())
     }
 }

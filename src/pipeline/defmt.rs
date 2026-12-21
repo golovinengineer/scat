@@ -28,12 +28,12 @@ pub struct Firmware {
 }
 
 impl Firmware {
-    pub fn load(path: &Path, format: &str, with_location: bool) -> Result<Self> {
-        let context = || format!("--elf {}", path.display());
+    pub fn load(path: &Path, format: &str, with_location: bool) -> Result<Option<Self>> {
+        let context = || format!("cannot read defmt messages from {}", path.display());
         let elf = std::fs::read(path).with_context(context)?;
-        let table = Table::parse(&elf)
-            .with_context(context)?
-            .ok_or_else(|| anyhow!("{} has no defmt messages", path.display()))?;
+        let Some(table) = Table::parse(&elf).with_context(context)? else {
+            return Ok(None);
+        };
         let named = FormatterFormat::from_string(format, with_location);
         let locations = if with_location || named.is_none() {
             table.get_locations(&elf).with_context(context)?
@@ -57,11 +57,11 @@ impl Firmware {
         panic::set_hook(Box::new(|_| {}));
         let formatter = panic::catch_unwind(|| Formatter::new(config));
         panic::set_hook(hook);
-        Ok(Self {
+        Ok(Some(Self {
             table,
             locations,
             formatter: formatter.map_err(|_| anyhow!("--defmt-format: invalid '{format}'"))?,
-        })
+        }))
     }
 }
 
@@ -140,14 +140,18 @@ mod tests {
 
     #[test]
     fn decodes_whole_and_split_frames() {
-        let firmware = Firmware::load(Path::new(ELF), "default", false).unwrap();
+        let firmware = Firmware::load(Path::new(ELF), "default", false)
+            .unwrap()
+            .unwrap();
         assert_eq!(decode(&firmware, [FRAMES]), TEXT);
         assert_eq!(decode(&firmware, FRAMES.chunks(1)), TEXT);
     }
 
     #[test]
     fn goes_on_after_a_malformed_frame() {
-        let firmware = Firmware::load(Path::new(ELF), "default", false).unwrap();
+        let firmware = Firmware::load(Path::new(ELF), "default", false)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             decode(&firmware, [b"\x01\x02\x00", FRAMES]),
             format!("<malformed defmt frame>\n{TEXT}")
@@ -166,7 +170,10 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let frame = b"\x01\x00\xdc\x05\x00\x00\x02\x00\x00\x00ok";
         assert_eq!(
-            decode(&firmware.unwrap(), [&frame[..], b"\xff\xff", frame]),
+            decode(
+                &firmware.unwrap().unwrap(),
+                [&frame[..], b"\xff\xff", frame]
+            ),
             "1.500 INFO  boot ok\n<malformed defmt data, reconnect to decode again>\n"
         );
     }
@@ -177,7 +184,9 @@ mod tests {
             ("oneline", true, "1.500 [INFO ] boot ok (fw fw/src/main.rs:"),
             ("{L:severity} {f} {s}", false, "INFO  main.rs boot ok\n"),
         ] {
-            let firmware = Firmware::load(Path::new(ELF), format, location).unwrap();
+            let firmware = Firmware::load(Path::new(ELF), format, location)
+                .unwrap()
+                .unwrap();
             let out = decode(&firmware, [FRAMES]);
             assert!(out.starts_with(expected), "{out}");
         }
@@ -187,7 +196,11 @@ mod tests {
     fn rejects_bad_format_and_elf() {
         for (path, format, expected) in [
             (ELF, "{nope", "--defmt-format: invalid '{nope'"),
-            ("Cargo.toml", "default", "--elf Cargo.toml"),
+            (
+                "Cargo.toml",
+                "default",
+                "cannot read defmt messages from Cargo.toml",
+            ),
         ] {
             let error = Firmware::load(Path::new(path), format, false)
                 .err()

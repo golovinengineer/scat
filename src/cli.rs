@@ -45,8 +45,9 @@ pub enum StopBits {
 }
 
 #[cfg(feature = "defmt")]
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Decode {
+    Auto,
     Text,
     Defmt,
 }
@@ -169,9 +170,9 @@ pub struct Args {
     #[arg(long)]
     pub hex: bool,
 
-    /// What the device sends; defmt frames need the firmware's --elf
+    /// What the device sends: text, defmt frames (needs --elf), or auto: defmt on RTT channels named defmt, else text
     #[cfg(feature = "defmt")]
-    #[arg(long, default_value = "text", requires_if("defmt", "elf"))]
+    #[arg(long, default_value = "auto", requires_if("defmt", "elf"))]
     pub decode: Decode,
 
     /// defmt line format: default, oneline or a custom one such as "{t} {L} {s}"; colours in it are ignored

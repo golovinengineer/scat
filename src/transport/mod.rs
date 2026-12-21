@@ -17,7 +17,17 @@ pub mod rtt;
 pub mod serial;
 
 use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+/// The RTT up channel that data came from.
+#[derive(Clone)]
+pub struct Source {
+    pub number: usize,
+    pub name: String,
+    /// Shown together with other channels.
+    pub merged: bool,
+}
 
 pub trait Transport: Send {
     /// A timeout returns Ok(0). ConnectionReset means the target was reset but the link still works.
@@ -39,6 +49,14 @@ pub trait Transport: Send {
     /// Whether devices commonly end lines with a bare LF, which a raw terminal draws as a staircase.
     fn bare_lf(&self) -> bool {
         false
+    }
+    /// The channel of the last read.
+    fn source(&self) -> Option<Source> {
+        None
+    }
+    /// The running firmware's ELF, None if unknown; given each time its control block is found.
+    fn elf(&mut self) -> Option<Option<PathBuf>> {
+        None
     }
     /// A message for the user, taken once.
     fn notice(&mut self) -> Option<String> {
@@ -75,7 +93,7 @@ pub trait Controls {
 
 pub enum TransportEvent {
     /// Bytes and when they were read.
-    Data(Vec<u8>, Instant),
+    Data(Vec<u8>, Instant, Option<Source>),
     Disconnected(io::Error),
     Reconnected(String),
 }
