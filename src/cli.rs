@@ -44,6 +44,13 @@ pub enum StopBits {
     Two,
 }
 
+#[cfg(feature = "defmt")]
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Decode {
+    Text,
+    Defmt,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Flow {
     None,
@@ -162,6 +169,21 @@ pub struct Args {
     #[arg(long)]
     pub hex: bool,
 
+    /// What the device sends; defmt frames need the firmware's --elf
+    #[cfg(feature = "defmt")]
+    #[arg(long, default_value = "text", requires_if("defmt", "elf"))]
+    pub decode: Decode,
+
+    /// defmt line format: default, oneline or a custom one such as "{t} {L} {s}"; colours in it are ignored
+    #[cfg(feature = "defmt")]
+    #[arg(long, value_name = "FORMAT", default_value = "default")]
+    pub defmt_format: String,
+
+    /// Show where each defmt message was logged; custom formats name the location themselves, as {f}:{l}
+    #[cfg(feature = "defmt")]
+    #[arg(long)]
+    pub defmt_location: bool,
+
     /// Keep a status line at the bottom of the terminal
     #[arg(long)]
     pub status: bool,
@@ -220,8 +242,8 @@ pub struct Args {
     #[arg(long, global = true, value_name = "NAME")]
     pub chip: Option<String>,
 
-    /// Firmware ELF whose _SEGGER_RTT symbol locates the RTT control block; default: the project's build if its block is in RAM, else scan RAM
-    #[cfg(feature = "rtt")]
+    /// Firmware ELF, for defmt decoding and to locate the RTT control block by its _SEGGER_RTT symbol; RTT default: the project's build if its block is in RAM, else scan RAM
+    #[cfg(any(feature = "rtt", feature = "defmt"))]
     #[arg(long, global = true, value_name = "FILE")]
     pub elf: Option<PathBuf>,
 

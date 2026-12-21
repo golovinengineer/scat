@@ -3,7 +3,7 @@
 A serial terminal for embedded developers, for Linux, macOS and Windows.
 Inspired by [tio](https://github.com/tio/tio): simple, with sensible defaults.
 
-defmt and flashing through [probe-rs](https://probe.rs) come next: see [Planned](#planned) and the
+Flashing through [probe-rs](https://probe.rs) comes next: see [Planned](#planned) and the
 [milestones](https://github.com/golovinengineer/scat/milestones).
 
 ## Features
@@ -19,12 +19,13 @@ defmt and flashing through [probe-rs](https://probe.rs) come next: see [Planned]
 - Hex view that fills rows as bytes arrive, local echo, line-ending and backspace mapping
 - DTR/RTS control, break, flow control and reset sequences (ESP32 auto-reset included)
 - RTT through a debug probe with probe-rs (`--no-default-features` builds serial only)
+- defmt decoding with the firmware's ELF, coloured by level, optionally with file and line
 - Works in pipes and redirects, with `--timeout` for scripts
 - Clear errors for missing, busy and permission-denied ports
 
 ## Planned
 
-- defmt decoding over RTT and serial
+- defmt turned on by itself over RTT, also next to plain-text channels
 - Flash, reset and attach in one step (`cargo run` runner)
 - MCUmgr/SMP image management for MCUboot apps
 
@@ -71,12 +72,15 @@ scat rtt --reset-on-connect  # reset the target and show its output from boot
 scat rtt --elf target/thumbv7em-none-eabihf/debug/app  # RTT through the only debug probe
 scat rtt:0483:374b --chip STM32F411RETx  # RTT through the probe matching 0483:374b, scanning RAM
 scat rtt --channel all  # merge all RTT up channels, each line starting with its [channel name]
+scat /dev/ttyACM0 --decode defmt --elf target/thumbv7em-none-eabihf/debug/app  # decode defmt frames
 scat --help
 ```
 
 Without `--chip`, scat takes the chip from the `probe-rs run --chip` runner in `.cargo/config.toml` or from `Embed.toml`, else lets probe-rs detect it.
 
 RTT firmware often ends lines with LF alone. On a terminal scat adds the missing CR; logs, files and pipes stay without it.
+
+`--decode defmt` works on serial ports and on an RTT channel that carries only defmt, not with `--channel all`. `--defmt-format` takes `default`, `oneline` or a [custom format](https://defmt.ferrous-systems.com/custom-log-output), whose colours are ignored: scat colours lines by level. `--defmt-location` adds the file and line, which need `debug = 2` in the firmware's cargo profile. `--map` doesn't apply to defmt.
 
 With no port given, scat attaches to each debug probe for a moment, without resetting the target, and offers the ones whose firmware has an RTT control block next to that board's serial ports; `scat list` shows why the others aren't offered. Letting go of a probe halts its target's cores for a moment, as probe-rs clears breakpoints: for firmware that can't take that (a BLE stack, say), pass `--no-rtt-discovery`.
 
