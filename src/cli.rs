@@ -246,7 +246,7 @@ pub struct Args {
     #[arg(long, value_name = "N|all", default_value = "0", value_parser = parse_channel)]
     pub channel: Channel,
 
-    /// Attach to the RTT target under reset
+    /// Attach to the RTT target under reset; for chips without debug access in reset (e.g. nRF54L15), use --reset-on-connect
     #[cfg(feature = "rtt")]
     #[arg(long)]
     pub connect_under_reset: bool,
