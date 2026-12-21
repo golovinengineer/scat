@@ -167,6 +167,23 @@ fn device_output_reaches_stdout() {
     );
 }
 
+#[cfg(feature = "defmt")]
+#[test]
+fn defmt_output_reaches_stdout() {
+    output_case(
+        &[
+            "--timeout",
+            "2s",
+            "--decode",
+            "defmt",
+            "--elf",
+            "tests/fixtures/defmt/app.elf",
+        ],
+        b"\x00\x01\xdc\x05\x022okg\x00",
+        b"1.500 INFO  boot ok\n",
+    );
+}
+
 #[test]
 fn device_output_reaches_log() {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("scat-log-test.log");

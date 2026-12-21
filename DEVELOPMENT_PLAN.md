@@ -77,8 +77,8 @@ does not exist yet.
   optional one-line status bar, and a prefix key (default `Ctrl-T`, like
   tio) for commands. This keeps native scrollback. A full-screen TUI
   (ratatui) can come later as `--tui` for split RTT channel views.
-- **Feature flags**: `default = ["rtt"]` (decided), `rtt = ["dep:probe-rs"]`,
-  `flash = ["rtt"]`, `defmt = ["dep:defmt-decoder"]`, `smp = [...]`. `cargo install
+- **Feature flags**: `default = ["rtt", "defmt"]` (decided), `rtt = ["dep:probe-rs"]`,
+  `flash = ["rtt"]`, `defmt = ["dep:defmt-decoder", "dep:colored"]`, `smp = [...]`. `cargo install
   scat --no-default-features` gives a small serial-only binary.
 
 Proposed module layout:
@@ -225,7 +225,7 @@ opens its RTT output as easily as `scat /dev/ttyACM0` opens a port.
 - [ ] defmt decoder stage (`defmt-decoder` crate) fed by `--elf`. Works
       over **both RTT and serial** (rzcobs-framed defmt over UART is
       common, and few tools decode it).
-- [ ] Location info (`file:line`) and log levels mapped to the M2
+- [x] Location info (`file:line`) and log levels mapped to the M2
       highlighting.
 - [ ] Warn when the ELF does not match the running firmware (compare the
       defmt version/table, or the RTT block address).

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "defmt")]
+pub mod defmt;
 pub mod hex;
 pub mod highlight;
 pub mod lines;

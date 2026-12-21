@@ -22,9 +22,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "defmt")]
+use crate::cli::Decode;
 use crate::cli::{Args, Backspace, Color, Eol, Flow, Map, Reset, Timestamp};
+#[cfg(feature = "defmt")]
+use crate::pipeline::defmt::{Defmt, Firmware};
 use crate::pipeline::lines::Lines;
 use crate::pipeline::log::{strip, Escape, Log};
+use crate::pipeline::text::Text;
 use crate::pipeline::{self, Decoder};
 use crate::term::{key_to_bytes, RawMode, StatusLine};
 use crate::transport::{Transport, TransportEvent};
@@ -103,6 +108,28 @@ enum Event {
 pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result<()> {
     const STATUS_EVERY: Duration = Duration::from_millis(200);
     let started = Instant::now();
+    #[cfg(feature = "defmt")]
+    let firmware = match (args.decode, &args.elf) {
+        (Decode::Defmt, Some(elf)) => Some(Firmware::load(
+            elf,
+            &args.defmt_format,
+            args.defmt_location,
+        )?),
+        _ => None,
+    };
+    #[cfg(feature = "defmt")]
+    let defmt = firmware.is_some();
+    #[cfg(not(feature = "defmt"))]
+    let defmt = false;
+    let new_decoder = |hex| -> Box<dyn Decoder + '_> {
+        #[cfg(feature = "defmt")]
+        if let (false, Some(firmware)) = (hex, &firmware) {
+            return Box::new(Defmt::new(firmware));
+        }
+        pipeline::decoder(hex)
+    };
+    // --map would change defmt frames.
+    let map: &[Map] = if defmt { &[] } else { &args.map };
     let mut hex = args.hex;
     let mut echo = args.echo;
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -144,7 +171,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
     } else {
         eprintln!("Connected to {device}. Ctrl-C to quit.");
     }
-    let mut decoder = pipeline::decoder(hex);
+    let mut decoder = new_decoder(hex);
     let _raw = tty.then(RawMode::enable).transpose()?;
     let (tx, rx) = mpsc::channel::<Event>();
 
@@ -172,7 +199,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         send(&out_tx, reset_steps(dtr, rts), &mut dtr, &mut rts);
     }
     let quiet = transport.quiet();
-    let add_cr = tty && transport.bare_lf();
+    let add_cr = tty && (defmt || transport.bare_lf());
     let io_tx = tx.clone();
     let no_reconnect = args.no_reconnect;
     let stop = Arc::new(AtomicBool::new(false));
@@ -404,14 +431,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 }
                 last_rx = now;
                 rx_bytes += data.len() as u64;
-                display(
-                    decoder.as_mut(),
-                    &args.map,
-                    &mut last,
-                    hex,
-                    &data,
-                    &mut text,
-                );
+                display(decoder.as_mut(), map, &mut last, hex, &data, &mut text);
                 render(
                     &mut stdout,
                     &mut text,
@@ -447,6 +467,10 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
             }
             Event::Device(TransportEvent::Reconnected(path)) => {
                 lost = None;
+                if !hex {
+                    // Drops a defmt frame that the disconnect cut.
+                    decoder = new_decoder(hex);
+                }
                 device = format!("{path}{settings}");
                 if let Some(log) = &mut log {
                     log.message(&format!("--- reconnected ({path}) ---"), Instant::now())?;
@@ -493,8 +517,10 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             }
                         }
                         if echo {
+                            // Typed text isn't part of the device's stream, such as a defmt frame.
+                            let mut typed = Text::default();
                             display(
-                                decoder.as_mut(),
+                                if hex { decoder.as_mut() } else { &mut typed },
                                 &args.map,
                                 &mut last,
                                 hex,
@@ -566,7 +592,7 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             )?;
                             hex = !hex;
                             lines.hex = hex;
-                            decoder = pipeline::decoder(hex);
+                            decoder = new_decoder(hex);
                             notice(
                                 &mut stdout,
                                 line_start,

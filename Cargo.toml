@@ -22,10 +22,13 @@ ctrlc = { version = "3.4", features = ["termination"] }
 jiff = "1.1"
 regex-lite = "0.1"
 probe-rs = { version = "0.32", default-features = false, features = ["builtin-targets", "cmsisdap_v1", "object"], optional = true }
+defmt-decoder = { version = "1.2", optional = true }
+colored = { version = "2", optional = true }
 
 [features]
-default = ["rtt"]
+default = ["rtt", "defmt"]
 rtt = ["dep:probe-rs"]
+defmt = ["dep:defmt-decoder", "dep:colored"]
 
 [dev-dependencies]
 assert_cmd = "2.1"
