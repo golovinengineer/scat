@@ -714,6 +714,14 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             let _ = out_tx.send(Out::Channels);
                         }
                         Command::AllChannels => {
+                            if args.log_raw {
+                                notice(
+                                    &mut stdout,
+                                    line_start,
+                                    "all channels: not with --log-raw, which can't tell them apart",
+                                )?;
+                                continue;
+                            }
                             let _ = out_tx.send(Out::Channel(None));
                         }
                         Command::Stats => {

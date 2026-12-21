@@ -204,7 +204,7 @@ pub struct Args {
     /// Append the session to this file as plain text (device ANSI escapes removed)
     #[arg(long, value_name = "FILE")]
     pub log: Option<PathBuf>,
-    /// Log the device's bytes unchanged
+    /// Log the device's bytes unchanged; not with --channel all
     #[arg(long, conflicts_with_all = ["log_timestamp", "log_tx"])]
     pub log_raw: bool,
     /// Timestamps in the log; default: follow --timestamp and Ctrl-T t

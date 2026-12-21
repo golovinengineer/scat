@@ -415,3 +415,13 @@ fn test_help_shows_parity_option() {
         .success()
         .stdout(predicate::str::contains("--parity").or(predicate::str::contains("parity")));
 }
+
+#[cfg(feature = "rtt")]
+#[test]
+fn test_raw_log_rejects_merged_channels() {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("scat");
+    cmd.args(["rtt", "--channel", "all", "--log-raw"]);
+    cmd.assert().failure().stderr(predicate::str::contains(
+        "--log-raw can't tell merged channels apart",
+    ));
+}
