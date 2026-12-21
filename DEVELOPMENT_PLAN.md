@@ -213,7 +213,7 @@ in the same picker and opens with the same terminal options.
 - [x] **Reconnect after target reset**: detect a lost or reinitialised
       control block (the address changed or the buffer pointers reset)
       and attach again. Same markers as serial.
-- [ ] Polling interval setting. Note the effect on halting/debugging
+- [x] Polling interval setting (`--rtt-poll`). Note the effect on halting/debugging
       and on power-sensitive targets (attaching keeps debug clocks
       running in sleep) in the docs.
 

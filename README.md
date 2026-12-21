@@ -80,6 +80,8 @@ RTT firmware often ends lines with LF alone. On a terminal scat adds the missing
 
 With no port given, scat attaches to each debug probe for a moment, without resetting the target, and offers the ones whose firmware has an RTT control block next to that board's serial ports; `scat list` shows why the others aren't offered. Letting go of a probe halts its target's cores for a moment, as probe-rs clears breakpoints: for firmware that can't take that (a BLE stack, say), pass `--no-rtt-discovery`.
 
+RTT has no way to announce new data, so scat keeps reading the target's RAM through the probe, on Arm chips without halting the core. When there is nothing new it waits `--rtt-poll` (10 ms by default) before the next read. A shorter wait helps when bursts overflow a small RTT buffer; a longer one puts less load on the probe and the target's memory bus. To measure sleep current, quit scat, and power-cycle the board if the current stays high: an attached probe can keep the chip's debug logic and clocks running in sleep, however rarely scat polls. A debugger can't use the probe while scat has it open.
+
 `--status` keeps the bottom row with a scroll region, so output still reaches scrollback. It is off in tmux and screen, which keep history only for full-screen scrolling. Some terminals, such as Rex, push the screen into scrollback when a pane with a status line gets shorter, so shrinking a mostly empty pane can move its content and blank lines there.
 
 In a session, press `Ctrl-T`, then:
