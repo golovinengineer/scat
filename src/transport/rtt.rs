@@ -59,7 +59,9 @@ pub struct RttTransport {
     /// The channels were listed for this control block.
     listed: bool,
     channel: Channel,
+    /// The up channel whose line is unfinished on screen, also after a reconnect.
     open: Option<usize>,
+    /// Output waiting for `read` to return it.
     pending: Vec<u8>,
     selector: Option<String>,
     chip: Option<String>,
@@ -119,8 +121,6 @@ impl RttTransport {
         self.scan = None;
         self.next_attach = None;
         self.listed = false;
-        self.open = None;
-        self.pending.clear();
         let probe = discover::find_probe(
             Lister::new().list_all_with_access(),
             self.selector.as_deref(),
@@ -505,7 +505,7 @@ fn tag(out: &mut Vec<u8>, open: &mut Option<usize>, channel: usize, name: &str, 
     for line in data.split_inclusive(|&b| b == b'\n') {
         if *open != Some(channel) {
             if open.is_some() {
-                out.extend_from_slice(b"\r\n");
+                out.push(b'\n');
             }
             out.extend_from_slice(format!("[{name}] ").as_bytes());
         }
@@ -668,6 +668,11 @@ impl Transport for RttTransport {
             }
             None => n.to_string(),
         };
+        // End the line another channel left unfinished.
+        if self.open.is_some_and(|open| open != n) {
+            self.pending.push(b'\n');
+            self.open = None;
+        }
         self.channel = Channel::One(n);
         self.notices.push_back(format!("showing up {n}: {name}"));
         Ok(())
@@ -714,7 +719,19 @@ mod tests {
         let mut open = None;
         tag(&mut out, &mut open, 0, "Terminal", b"one");
         tag(&mut out, &mut open, 1, "Log", b"two\n");
-        assert_eq!(out, b"[Terminal] one\r\n[Log] two\n");
+        assert_eq!(out, b"[Terminal] one\n[Log] two\n");
+    }
+
+    #[test]
+    fn switching_channel_ends_open_line() {
+        let args = clap::Parser::parse_from(["scat"]);
+        let mut transport = RttTransport::new(None, &args).unwrap();
+        transport.open = Some(0);
+        transport.select_channel(Some(0)).unwrap();
+        assert_eq!(transport.pending, b"");
+        transport.select_channel(Some(1)).unwrap();
+        transport.select_channel(Some(0)).unwrap();
+        assert_eq!(transport.pending, b"\n");
     }
 
     #[test]
