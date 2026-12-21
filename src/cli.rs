@@ -95,6 +95,13 @@ pub enum Color {
     Never,
 }
 
+#[cfg(feature = "rtt")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    One(usize),
+    All,
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "scat")]
 #[command(about = "Serial CAT - A cross-platform CLI serial port tool for hardware developers", long_about = None)]
@@ -234,6 +241,11 @@ pub struct Args {
     #[arg(long, value_name = "DURATION", default_value = "10ms", value_parser = parse_duration)]
     pub rtt_poll: Duration,
 
+    /// RTT up channel to show, or all to merge them with a [name] prefix on each line; the down channel with the same number takes input, else down channel 0
+    #[cfg(feature = "rtt")]
+    #[arg(long, value_name = "N|all", default_value = "0", value_parser = parse_channel)]
+    pub channel: Channel,
+
     /// Attach to the RTT target under reset
     #[cfg(feature = "rtt")]
     #[arg(long)]
@@ -256,6 +268,17 @@ pub enum Command {
     },
 }
 
+#[cfg(feature = "rtt")]
+fn parse_channel(s: &str) -> Result<Channel, String> {
+    if s == "all" {
+        Ok(Channel::All)
+    } else {
+        s.parse()
+            .map(Channel::One)
+            .map_err(|_| format!("invalid channel '{s}': use a channel number or all"))
+    }
+}
+
 fn parse_duration(s: &str) -> Result<Duration, String> {
     let (number, scale) = if let Some(number) = s.strip_suffix("ms") {
         (number, 0.001)
@@ -276,6 +299,15 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "rtt")]
+    #[test]
+    fn parses_channels() {
+        assert_eq!(parse_channel("0"), Ok(Channel::One(0)));
+        assert_eq!(parse_channel("12"), Ok(Channel::One(12)));
+        assert_eq!(parse_channel("all"), Ok(Channel::All));
+        assert!(parse_channel("none").is_err());
+    }
 
     #[test]
     fn parses_durations() {
