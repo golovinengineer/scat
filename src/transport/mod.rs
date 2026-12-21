@@ -20,9 +20,16 @@ use std::io;
 use std::time::{Duration, Instant};
 
 pub trait Transport: Send {
-    /// A timeout returns Ok(0).
+    /// A timeout returns Ok(0). ConnectionReset means the target was reset but the link still works.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Resets the target through the debug probe.
+    fn reset(&mut self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no debug probe on this transport",
+        ))
+    }
     /// Short description for the status line.
     fn describe(&self) -> String;
     /// Tries once to find and reopen the device; returns its current path.

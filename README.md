@@ -9,7 +9,7 @@ defmt and flashing through [probe-rs](https://probe.rs) come next: see [Planned]
 ## Features
 
 - Interactive serial terminal that keeps your scrollback, with a `Ctrl-T` command key
-- Auto-reconnect when a USB device resets, even if its path changes
+- Auto-reconnect when a USB device resets (even if its path changes), or RTT after a target reset or probe replug
 - Port list with USB serial numbers and a guess at the board or chip, also as JSON
 - Interactive port picker and matching by VID:PID, serial, product or manufacturer
 - Line timestamps (wall clock, since connect, or since the previous line)
@@ -67,6 +67,7 @@ scat /dev/ttyACM0 --highlight 'fail|timeout'  # mark matches; log levels are col
 scat /dev/ttyACM0 > log.txt  # capture to a file
 scat /dev/ttyUSB0 --reset esp32-reset --reset-on-connect  # reset an ESP32 on connect
 echo help | scat /dev/ttyACM0 --timeout 2s  # send, print the answer, exit
+scat rtt --reset-on-connect  # reset the target and show its output from boot
 scat rtt --elf target/thumbv7em-none-eabihf/debug/app  # RTT through the only debug probe
 scat rtt:0483:374b --chip STM32F411RETx  # RTT through the probe matching 0483:374b, scanning RAM
 scat rtt --channel all  # merge all RTT up channels, each line starting with its [channel name]
@@ -99,7 +100,7 @@ In a session, press `Ctrl-T`, then:
 | `d` | toggle DTR |
 | `r` | toggle RTS |
 | `b` | send a break |
-| `R` | run the reset sequence |
+| `R` | reset the device (`--reset` sequence, or the probe for RTT) |
 | `Ctrl-T` | send a literal Ctrl-T |
 
 ## License

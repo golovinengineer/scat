@@ -210,7 +210,7 @@ in the same picker and opens with the same terminal options.
 - [x] **Multiple channels**: `--channel N|all`, `Ctrl-T 0-9` and `Ctrl-T a` to switch,
       `Ctrl-T i` to list channels, and channel lists on attach; merged output
       has `[name]` prefixes.
-- [ ] **Reconnect after target reset**: detect a lost or reinitialised
+- [x] **Reconnect after target reset**: detect a lost or reinitialised
       control block (the address changed or the buffer pointers reset)
       and attach again. Same markers as serial.
 - [ ] Polling interval setting. Note the effect on halting/debugging
@@ -241,8 +241,8 @@ Keep it small: **flash + reset + attach**. Nothing more.
       covers the main daily loop: build → flash → watch logs.
 - [ ] Cargo runner use: `runner = "scat flash --then rtt --chip X"` so
       that `cargo run` flashes and opens the monitor.
-- [ ] `Ctrl-T r` inside an RTT session: reset the target over the probe.
-      `Ctrl-T f`: flash the last ELF again, then re-attach.
+- [x] `Ctrl-T R` inside an RTT session: reset the target over the probe.
+- [ ] `Ctrl-T f`: flash the last ELF again, then re-attach.
 
 ### M6: Config & profiles
 

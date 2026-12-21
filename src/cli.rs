@@ -146,11 +146,11 @@ pub struct Args {
     #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub rts: Option<bool>,
 
-    /// Reset sequence for Ctrl-T R
+    /// Reset sequence for serial ports; RTT resets through the probe
     #[arg(long, default_value = "dtr-pulse")]
     pub reset: Reset,
 
-    /// Run the --reset sequence once after connecting
+    /// Reset the device once after connecting: the --reset sequence, or through the probe for RTT
     #[arg(long)]
     pub reset_on_connect: bool,
 
