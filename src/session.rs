@@ -56,6 +56,7 @@ enum Out {
     /// None shows all channels.
     Channel(Option<usize>),
     Channels,
+    Reset,
     Wait(Duration),
 }
 
@@ -83,7 +84,11 @@ const COMMANDS: &[(u8, Command, &str)] = &[
     (b'd', Command::Dtr, "toggle DTR"),
     (b'r', Command::Rts, "toggle RTS"),
     (b'b', Command::Break, "send a break"),
-    (b'R', Command::Reset, "run the reset sequence"),
+    (
+        b'R',
+        Command::Reset,
+        "reset the device (--reset sequence, or the probe for RTT)",
+    ),
     (PREFIX, Command::SendPrefix, "send a literal Ctrl-T"),
 ];
 
@@ -155,13 +160,16 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
         .unwrap_or(cfg!(unix) || matches!(args.flow, Flow::RtsCts));
     let usb_jtag = transport.usb_id() == Some(ESP_USB_JTAG);
     let (out_tx, out_rx) = mpsc::channel::<Out>();
+    let has_lines = transport.controls().is_some();
+    let reset_steps = |dtr, rts| {
+        if has_lines {
+            steps(args.reset, dtr, rts, usb_jtag)
+        } else {
+            vec![Out::Reset]
+        }
+    };
     if args.reset_on_connect {
-        send(
-            &out_tx,
-            steps(args.reset, dtr, rts, usb_jtag),
-            &mut dtr,
-            &mut rts,
-        );
+        send(&out_tx, reset_steps(dtr, rts), &mut dtr, &mut rts);
     }
     let quiet = transport.quiet();
     let add_cr = tty && transport.bare_lf();
@@ -176,6 +184,12 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 .try_iter()
                 .try_for_each(|out| match out {
                     Out::Data(data) => transport.write(&data),
+                    Out::Reset => {
+                        if let Err(error) = transport.reset() {
+                            let _ = io_tx.send(Event::Notice(format!("reset: {error}")));
+                        }
+                        Ok(())
+                    }
                     out @ (Out::Channel(_) | Out::Channels) => {
                         let result = match out {
                             Out::Channel(n) => transport.select_channel(n),
@@ -196,9 +210,11 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                                 Out::Dtr(on) => controls.set_dtr(on),
                                 Out::Rts(on) => controls.set_rts(on),
                                 Out::Break(on) => controls.set_break(on),
-                                Out::Data(_) | Out::Channel(_) | Out::Channels | Out::Wait(_) => {
-                                    unreachable!()
-                                }
+                                Out::Data(_)
+                                | Out::Channel(_)
+                                | Out::Channels
+                                | Out::Reset
+                                | Out::Wait(_) => unreachable!(),
                             },
                             None => Err(io::Error::new(
                                 io::ErrorKind::Unsupported,
@@ -219,18 +235,23 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                 Ok(0) => continue,
                 Ok(n) => TransportEvent::Data(buf[..n].to_vec(), Instant::now()),
                 Err(e) => {
+                    // The target's boot output soon overflows its RTT buffer.
+                    let mut immediate = e.kind() == io::ErrorKind::ConnectionReset;
                     let sent = io_tx.send(Event::Device(TransportEvent::Disconnected(e)));
                     if sent.is_err() || no_reconnect {
                         return;
                     }
                     loop {
-                        thread::sleep(Duration::from_millis(250));
+                        if !immediate {
+                            thread::sleep(Duration::from_millis(250));
+                        }
                         if stopped.load(Ordering::Relaxed) {
                             return;
                         }
                         if let Ok(path) = transport.reconnect() {
                             break TransportEvent::Reconnected(path);
                         }
+                        immediate = false;
                     }
                 }
             };
@@ -678,18 +699,10 @@ pub fn run(mut transport: Box<dyn Transport>, port: &str, args: &Args) -> Result
                             if lost.is_some() {
                                 continue;
                             }
-                            send(
-                                &out_tx,
-                                steps(args.reset, dtr, rts, usb_jtag),
-                                &mut dtr,
-                                &mut rts,
-                            );
+                            send(&out_tx, reset_steps(dtr, rts), &mut dtr, &mut rts);
                             let value = args.reset.to_possible_value().unwrap();
-                            notice(
-                                &mut stdout,
-                                line_start,
-                                &format!("reset: {}", value.get_name()),
-                            )?;
+                            let name = if has_lines { value.get_name() } else { "probe" };
+                            notice(&mut stdout, line_start, &format!("reset: {name}"))?;
                         }
                     }
                 }

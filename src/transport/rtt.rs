@@ -33,6 +33,10 @@ use crate::discover;
 
 /// How often to look for a control block that isn't there yet.
 const ATTACH_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a reset target has to set up its control block where it was, before RAM is scanned:
+/// a scan may find a bootloader's block first.
+const REBOOT_TIME: Duration = Duration::from_secs(2);
+const HALT_TIMEOUT: Duration = Duration::from_millis(500);
 /// RAM read per scan step: an early block is found fast, and output flows during the scan.
 const SCAN_CHUNK: u64 = 4096;
 /// How long a write waits for the target to drain a full down channel before dropping the rest.
@@ -49,6 +53,11 @@ pub const PATH: &str = "rtt";
 pub struct RttTransport {
     session: Option<Session>,
     rtt: Option<Rtt>,
+    elf: Option<PathBuf>,
+    /// Where the control block was before a reset.
+    block: Option<u64>,
+    /// The control block was lost, but the probe still works.
+    reset: bool,
     /// The control block's address from `--elf`; without it RAM is scanned.
     elf_block: Option<u64>,
     /// Control block addresses in RAM from the project's builds, newest first.
@@ -81,20 +90,13 @@ impl RttTransport {
     }
 
     fn new(selector: Option<&str>, args: &Args) -> Result<Self> {
-        let elf_block = match &args.elf {
-            Some(path) => {
-                let elf =
-                    std::fs::read(path).with_context(|| format!("--elf {}", path.display()))?;
-                let address = rtt::find_rtt_control_block_in_raw_file(&elf)
-                    .with_context(|| format!("--elf {}", path.display()))?
-                    .ok_or_else(|| anyhow!("{} has no _SEGGER_RTT symbol", path.display()))?;
-                Some(address)
-            }
-            None => None,
-        };
+        let elf_block = args.elf.as_deref().map(elf_block).transpose()?;
         Ok(Self {
             session: None,
             rtt: None,
+            elf: args.elf.clone(),
+            block: None,
+            reset: false,
             elf_block,
             project_blocks: Vec::new(),
             scan: None,
@@ -117,10 +119,7 @@ impl RttTransport {
     fn attach(&mut self) -> Result<()> {
         // A probe is opened exclusively: the old session would block the new one.
         self.session = None;
-        self.rtt = None;
-        self.scan = None;
-        self.next_attach = None;
-        self.listed = false;
+        self.release();
         let probe = discover::find_probe(
             Lister::new().list_all_with_access(),
             self.selector.as_deref(),
@@ -189,7 +188,7 @@ impl RttTransport {
             // As the cause, so `targets` counts it as no block.
             Some(address) => {
                 let mut core = session.core(0)?;
-                let found = if ram(&core).iter().any(|range| range.contains(&address)) {
+                let found = if in_ram(&core, address) {
                     Rtt::attach_at(&mut core, address)
                 } else {
                     // A register outside RAM may change when read.
@@ -218,7 +217,7 @@ impl RttTransport {
         Ok(())
     }
 
-    fn queue_channels(&mut self) -> io::Result<()> {
+    fn queue_channels(&mut self) -> Result<(), rtt::Error> {
         let mut core = core(&mut self.session)?;
         let Some(rtt) = &mut self.rtt else {
             self.notices.push_back("no RTT control block yet".into());
@@ -278,6 +277,13 @@ fn input(rtt: &mut Rtt, channel: Channel) -> Option<&mut DownChannel> {
 fn label(name: Option<&str>, number: usize) -> String {
     name.filter(|name| !name.is_empty())
         .map_or_else(|| number.to_string(), str::to_owned)
+}
+
+fn elf_block(path: &Path) -> Result<u64> {
+    let elf = std::fs::read(path).with_context(|| format!("--elf {}", path.display()))?;
+    rtt::find_rtt_control_block_in_raw_file(&elf)
+        .with_context(|| format!("--elf {}", path.display()))?
+        .ok_or_else(|| anyhow!("{} has no _SEGGER_RTT symbol", path.display()))
 }
 
 fn entries(dir: &Path) -> impl Iterator<Item = PathBuf> {
@@ -433,6 +439,10 @@ fn project_chip() -> Option<String> {
         .or_else(|| chip_in(&["Embed.local.toml", "Embed.toml"], EMBED_CHIP))
 }
 
+fn in_ram(core: &Core, address: u64) -> bool {
+    ram(core).iter().any(|range| range.contains(&address))
+}
+
 fn ram(core: &Core) -> Vec<Range<u64>> {
     core.memory_regions()
         .filter_map(MemoryRegion::as_ram_region)
@@ -514,29 +524,88 @@ fn tag(out: &mut Vec<u8>, open: &mut Option<usize>, channel: usize, name: &str, 
     }
 }
 
-fn core(session: &mut Option<Session>) -> io::Result<Core<'_>> {
+fn core(session: &mut Option<Session>) -> Result<Core<'_>, rtt::Error> {
     let session = session
         .as_mut()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "probe disconnected"))?;
-    session.core(0).map_err(io::Error::other)
+        .ok_or_else(|| rtt::Error::Probe(Error::Other("probe disconnected".into())))?;
+    session.core(0).map_err(rtt::Error::Probe)
+}
+
+/// None if there is no valid block: the firmware may be setting it up, or its RAM may be off.
+fn attach_at(core: &mut Core, address: u64) -> Result<Option<Rtt>, rtt::Error> {
+    // An address from another chip's build may be a register that reading changes.
+    let found = in_ram(core, address)
+        .then(|| Rtt::attach_at(core, address).ok())
+        .flatten();
+    if found.is_none() {
+        // Fails if it's the probe that is lost.
+        core.core_halted()?;
+    }
+    Ok(found)
 }
 
 impl RttTransport {
+    /// Drops the control block, to look for it again.
+    fn release(&mut self) {
+        if let Some(rtt) = self.rtt.take() {
+            self.block = Some(rtt.ptr());
+        }
+        self.scan = None;
+        self.listed = false;
+        self.next_attach = self.block.map(|_| Instant::now() + REBOOT_TIME);
+    }
+
+    fn check<T>(&mut self, result: Result<T, rtt::Error>) -> io::Result<T> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(rtt::Error::Probe(error)) => Err(io::Error::other(error)),
+            Err(error) => {
+                self.release();
+                self.reset = true;
+                Err(io::Error::new(io::ErrorKind::ConnectionReset, error))
+            }
+        }
+    }
+
     /// Takes a step looking for the control block, or for other blocks once it's found.
-    fn seek(&mut self) -> io::Result<()> {
+    fn seek(&mut self) -> Result<(), rtt::Error> {
         let mut core = core(&mut self.session)?;
+        let now = Instant::now();
+        if let Some(rtt) = &mut self.rtt {
+            if self.next_attach.is_none_or(|next| next <= now) {
+                // A cleared or overwritten block may read as an idle one.
+                let mut found =
+                    attach_at(&mut core, rtt.ptr())?.ok_or(rtt::Error::ControlBlockNotFound)?;
+                // The firmware may set up more channels after the block itself.
+                if found.up_channels().len() != rtt.up_channels().len()
+                    || found.down_channels().len() != rtt.down_channels().len()
+                {
+                    *rtt = found;
+                    self.listed = false;
+                }
+                self.next_attach = Some(now + ATTACH_INTERVAL);
+            }
+        } else {
+            // The ELF may be newer than the running firmware, so the old address counts too.
+            for address in self.block.into_iter().chain(self.elf_block) {
+                self.rtt = attach_at(&mut core, address)?;
+                if self.rtt.is_some() {
+                    self.scan = None;
+                    break;
+                }
+            }
+        }
         // The firmware may not have set up the control block yet: wait for it.
         if self.rtt.is_none()
             && self.scan.is_none()
             && self.next_attach.is_none_or(|next| next <= Instant::now())
         {
-            match self.elf_block {
-                Some(address) => {
-                    self.rtt = match Rtt::attach_at(&mut core, address) {
-                        Ok(rtt) => Some(rtt),
-                        Err(rtt::Error::ControlBlockNotFound) => None,
-                        Err(e) => return Err(io::Error::other(e)),
-                    };
+            match &self.elf {
+                Some(path) => {
+                    // A rebuild may move the block; during a build the file may be unreadable.
+                    if let Ok(address) = elf_block(path) {
+                        self.elf_block = Some(address);
+                    }
                     self.next_attach = Some(Instant::now() + ATTACH_INTERVAL);
                 }
                 // A project build counts only if its block is in RAM: it may be stale.
@@ -546,6 +615,8 @@ impl RttTransport {
                         .iter()
                         .find_map(|&address| Rtt::attach_at(&mut core, address).ok());
                     if self.rtt.is_none() {
+                        // Scanning skips read errors, so a lost probe shows only here.
+                        core.core_halted()?;
                         self.scan = Some(Scan::new(&core));
                     }
                 }
@@ -572,10 +643,8 @@ impl RttTransport {
         }
         Ok(())
     }
-}
 
-impl Transport for RttTransport {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn receive(&mut self, buf: &mut [u8]) -> Result<usize, rtt::Error> {
         self.seek()?;
         if !self.listed && self.rtt.is_some() {
             self.listed = true;
@@ -587,7 +656,7 @@ impl Transport for RttTransport {
             // Merged output left from before a switch goes first.
             (Channel::One(n), Some(rtt)) if self.pending.is_empty() => match up(rtt, n) {
                 Some(up) => {
-                    let read = up.read(&mut core, buf).map_err(io::Error::other)?;
+                    let read = up.read(&mut core, buf)?;
                     if let Some(last) = buf[..read].last() {
                         self.open = (*last != b'\n').then_some(n);
                     }
@@ -599,7 +668,7 @@ impl Transport for RttTransport {
                 // Read on only once the merged output is taken, so it can't grow without bound.
                 if self.pending.is_empty() {
                     for up in rtt.up_channels() {
-                        let n = up.read(&mut core, buf).map_err(io::Error::other)?;
+                        let n = up.read(&mut core, buf)?;
                         let number = up.number();
                         let name = label(up.name(), number);
                         tag(&mut self.pending, &mut self.open, number, &name, &buf[..n]);
@@ -617,7 +686,7 @@ impl Transport for RttTransport {
         Ok(n)
     }
 
-    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+    fn transmit(&mut self, data: &[u8]) -> Result<(), rtt::Error> {
         let mut core = core(&mut self.session)?;
         // Without a down channel input is dropped: an error would read as a lost device.
         let Some(channel) = self.rtt.as_mut().and_then(|rtt| input(rtt, self.channel)) else {
@@ -627,13 +696,53 @@ impl Transport for RttTransport {
         let mut rest = data;
         // Firmware that never reads its down channel isn't a lost device: drop the rest.
         while !rest.is_empty() && Instant::now() < deadline {
-            let n = channel.write(&mut core, rest).map_err(io::Error::other)?;
+            let n = channel.write(&mut core, rest)?;
             rest = &rest[n..];
             if n == 0 {
                 sleep(self.poll);
             }
         }
         Ok(())
+    }
+
+    fn reset_target(&mut self) -> Result<(), rtt::Error> {
+        // Found before the reset, the block is cleared by it and quickly found again after it.
+        while self.rtt.is_none() {
+            self.seek()?;
+            if self.next_attach.is_some() {
+                break;
+            }
+        }
+        let mut core = core(&mut self.session)?;
+        let cleared = core
+            .reset_and_halt(HALT_TIMEOUT)
+            .and_then(|_| match &self.rtt {
+                // RAM survives a reset: the old block would be taken for the new one.
+                Some(rtt) => core.write_8(rtt.ptr(), &[0; Rtt::RTT_ID.len()]),
+                None => Ok(()),
+            });
+        // Also after an error, or the target stays halted.
+        let running = core.run();
+        cleared?;
+        Ok(running?)
+    }
+}
+
+impl Transport for RttTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.receive(buf);
+        self.check(result)
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let result = self.transmit(data);
+        self.check(result)
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        let result = self.reset_target();
+        self.release();
+        result.map_err(io::Error::other)
     }
 
     fn describe(&self) -> String {
@@ -679,13 +788,20 @@ impl Transport for RttTransport {
     }
 
     fn list_channels(&mut self) -> io::Result<()> {
-        self.queue_channels()
+        self.queue_channels().map_err(io::Error::other)
     }
 
     fn reconnect(&mut self) -> Result<String> {
         // Reset only on the first connect, like --reset-on-connect.
         self.under_reset = false;
-        self.attach()?;
+        if let Some(path) = &self.elf {
+            if let Ok(address) = elf_block(path) {
+                self.elf_block = Some(address);
+            }
+        }
+        if !std::mem::take(&mut self.reset) {
+            self.attach()?;
+        }
         Ok(PATH.to_owned())
     }
 }
@@ -693,6 +809,24 @@ impl Transport for RttTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_target_reset_separately_from_probe_errors() {
+        let args = clap::Parser::parse_from(["scat"]);
+        let mut transport = RttTransport::new(None, &args).unwrap();
+        let error = transport
+            .check::<()>(Err(rtt::Error::ReadPointerChanged))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(transport.reset);
+
+        transport.reset = false;
+        let error = transport
+            .check::<()>(Err(rtt::Error::Probe(Error::Timeout)))
+            .unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(!transport.reset);
+    }
 
     #[test]
     fn tags_complete_channel_lines() {
